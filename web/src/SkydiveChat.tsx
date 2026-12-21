@@ -212,13 +212,15 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [cfgMeta, setCfgMeta] = useState<{
     vision?: { has_key?: boolean };
-    voice?: { has_key?: boolean; engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean } };
+    voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } };
     laap?: Record<string, boolean>;
     proactive?: Record<string, unknown>;
     models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
   } | null>(null);
   /** 语音引擎：auto 云端优先本地兜底 / cloud 只走云端 / local 只走本机（Qwen3-TTS） */
   const [voiceEngine, setVoiceEngine] = useState("auto");
+  /** 转写引擎：auto 有 SenseVoice 模型就用它否则 :8762 / server 只 :8762 / sensevoice 只用 SenseVoice */
+  const [asrEngine, setAsrEngine] = useState("auto");
   const [localBargeIn, setLocalBargeIn] = useState(false);
   /** 推测门：半句静音就开始转写+想回答，真静够才放行（pipecat SpeculationGate） */
   const [specOn, setSpecOn] = useState(true);
@@ -943,7 +945,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       const d = (await r.json()) as {
         capabilities?: Record<string, boolean>;
         vision?: { base?: string; model?: string; has_key?: boolean };
-        voice?: { has_key?: boolean; engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean } };
+        voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } };
         laap?: Record<string, boolean>;
         proactive?: Record<string, unknown>;
         models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
@@ -957,6 +959,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       setCalmMs(String(d.guard?.calm_ms ?? 300));
       setCapDraft({ ...(d.capabilities || {}) });
       setVoiceEngine(String(d.voice?.engine || "auto"));
+      setAsrEngine(String(d.voice?.asr_engine || "auto"));
       setLocalBargeIn(Boolean(d.voice?.local_barge_in));
       setSpecOn(d.voice?.speculation !== false);
       setLaapDraft({ bridge: d.laap?.bridge !== false, skills: d.laap?.skills !== false, prefs: d.laap?.prefs !== false });
@@ -976,7 +979,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     const patch: Record<string, unknown> = {
       capabilities: capDraft,
       vision: { base: visionBase.trim(), model: visionModel.trim() },
-      voice: { engine: voiceEngine, local_barge_in: localBargeIn, speculation: specOn },
+      voice: { engine: voiceEngine, asr_engine: asrEngine, local_barge_in: localBargeIn, speculation: specOn },
       laap: { ...laapDraft },
       proactive: { ...proDraft },
       models: { brain: { base: brainBase.trim(), model: brainModel.trim() } },
@@ -992,7 +995,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      const d = (await r.json()) as { ok?: boolean; error?: string; capabilities?: Record<string, boolean>; vision?: { has_key?: boolean }; voice?: { has_key?: boolean; engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean } }; laap?: Record<string, boolean>; proactive?: Record<string, unknown> };
+      const d = (await r.json()) as { ok?: boolean; error?: string; capabilities?: Record<string, boolean>; vision?: { has_key?: boolean }; voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } }; laap?: Record<string, boolean>; proactive?: Record<string, unknown> };
       if (!d.ok) throw new Error(d.error || "保存失败");
       setCapDraft({ ...(d.capabilities || capDraft) });
       setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive });
@@ -1010,7 +1013,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     } finally {
       setCfgSaving(false);
     }
-  }, [brainBase, brainKey, brainModel, calmMs, capDraft, controlUrl, diveUrl, guardMode, laapDraft, localBargeIn, proDraft, specOn, visionBase, visionKey, visionModel, voiceEngine, voiceKey, wsUrl]);
+  }, [asrEngine, brainBase, brainKey, brainModel, calmMs, capDraft, controlUrl, diveUrl, guardMode, laapDraft, localBargeIn, proDraft, specOn, visionBase, visionKey, visionModel, voiceEngine, voiceKey, wsUrl]);
 
   /* ───────────────── 渲染 ───────────────── */
   const theme = SKYDIVE_CHAT_THEME[state];
@@ -1292,6 +1295,33 @@ export default function SkydiveChat(props: SkydiveChatProps) {
                   {o.label}
                 </button>
               ))}
+            </div>
+            <div className="skc-set-sub">转写引擎</div>
+            <div className="skc-seg" role="radiogroup" aria-label="转写引擎" data-seg="asr-engine">
+              {[
+                { k: "auto", label: "自动", hint: "有 SenseVoice 模型就用它，没有就回本机 :8762" },
+                { k: "sensevoice", label: "SenseVoice", hint: "只用进程内 SenseVoice（sherpa-onnx，不用 :8762）；模型不在就转写不了" },
+                { k: "server", label: "本机服务", hint: "只用 :8762 的 faster-whisper" },
+              ].map((o) => (
+                <button
+                  key={o.k}
+                  type="button"
+                  role="radio"
+                  aria-checked={asrEngine === o.k}
+                  className="skc-segbtn"
+                  data-asr={o.k}
+                  data-on={asrEngine === o.k ? "" : undefined}
+                  title={o.hint}
+                  onClick={() => setAsrEngine(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <div className="skc-set-hint" data-sensevoice={cfgMeta?.voice?.local?.sensevoice_ready ? "ok" : "off"}>
+              {cfgMeta?.voice?.local?.sensevoice_ready
+                ? "SenseVoice 模型已就位（本机进程内转写）"
+                : "SenseVoice 模型未安装 —— 自动模式下走 :8762 的 faster-whisper"}
             </div>
             <div className="skc-set-hint" data-local-voice={cfgMeta?.voice?.local?.ok ? "ok" : "off"}>
               {cfgMeta?.voice?.local?.ok

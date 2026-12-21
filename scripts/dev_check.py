@@ -50,7 +50,9 @@ def main() -> int:
     results.append(("python 编译（%d 文件）" % len(files), rc, out))
 
     if not a.quick:
-        for t in ("tests/test_proactive_unit.py", "tests/test_quick_actions.py", "tests/selftest_roles_guard.py"):
+        # 自动发现 tests/ 下全部 test_*.py / selftest_*.py（新增一个用例自动进门，不用改这里）
+        for t in sorted(str(p.relative_to(ROOT)) for p in (ROOT / "tests").glob("*.py")
+                        if p.name.startswith(("test_", "selftest_"))):
             rc, out = run([sys.executable, str(ROOT / t)], timeout=180)
             tail = "\n".join(out.splitlines()[-3:])
             results.append((f"单测 · {Path(t).stem}", rc, tail))

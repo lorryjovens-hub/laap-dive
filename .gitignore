@@ -25,3 +25,6 @@ Thumbs.db
 *.bak
 *.bak-*
 *.tmp
+
+# 临时验收脚本/截图
+_scratch/

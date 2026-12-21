@@ -38,7 +38,8 @@ DEFAULTS: Dict[str, Any] = {
     },
     "vision": {"base": "https://api.deepseek.com/v1", "model": "deepseek-flash", "api_key": ""},
     # 语音：engine = auto(云端优先，连不上自动转本地) / cloud(只云端 Seeduplex) / local(只用本机 :8762)
-    "voice": {"api_key": "", "engine": "auto", "local_barge_in": False, "speculation": True},
+    #       asr_engine = auto(有 SenseVoice 模型就用它，否则 :8762 faster-whisper) / server / sensevoice
+    "voice": {"api_key": "", "engine": "auto", "asr_engine": "auto", "local_barge_in": False, "speculation": True},
     # LAAP 打通总开关（都是可关的——关了就真的不调、不注入、不写记忆）
     "laap": {"bridge": True, "skills": True, "prefs": True},
     # 主动观察（与 laap_dive_proactive.DEFAULTS 同名同义）
@@ -134,10 +135,12 @@ def public_view() -> Dict[str, Any]:
                    "has_key": bool(effective_vision_key())},
         "voice": {"has_key": bool(effective_voice_key()),
                   "engine": str(vc.get("engine") or "auto"),
+                  "asr_engine": str(vc.get("asr_engine") or "auto"),
                   "local_barge_in": bool(vc.get("local_barge_in")),
                   "speculation": bool(vc.get("speculation", True)),
                   "local": {"ok": bool(lv.get("ok")), "asr_loaded": bool(lv.get("asr_loaded")),
-                            "tts_loaded": bool(lv.get("tts_loaded"))}},
+                            "tts_loaded": bool(lv.get("tts_loaded")),
+                            "sensevoice_ready": bool((lv.get("sensevoice") or {}).get("ready"))}},
         "laap": dict(d.get("laap") or {}),
         "proactive": dict(d.get("proactive") or {}),
         "gateway": dict(d.get("gateway") or {}),

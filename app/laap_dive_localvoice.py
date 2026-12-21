@@ -30,8 +30,10 @@ import io
 import json
 import os
 import struct
+import threading
 import time
 import wave
+from pathlib import Path
 
 try:
     import requests
@@ -86,21 +88,181 @@ def pcm16_to_wav(pcm: bytes, rate: int = IN_RATE, channels: int = 1) -> bytes:
     return buf.getvalue()
 
 
-def asr_wav(wav_bytes: bytes, language: str = "zh", timeout: float = 30.0) -> str:
-    """WAV → 文字。失败返回空串（调用方说「没听清」）。"""
+# ────────────────────────── 转写引擎：server / sensevoice ──────────────────────────
+#
+# 两种耳朵：
+#   server      :8762 的 faster-whisper（已有；要那台服务在跑）
+#   sensevoice  : sherpa-onnx + SenseVoice small int8（模型 239MB，无服务、进程内跑）
+# 为什么加第二种：:8762 是单点，它一挂本地语音就没耳朵了。SenseVoice 直接在
+# 本进程里加载模型，不依赖别的服务；模型不在就退回 server，不假装有。
+# 选项：设置 voice.asr_engine = auto(有模型走 SenseVoice，否则 server) / server / sensevoice
+
+SV_MODEL_FILE = "model.int8.onnx"
+SV_TOKENS_FILE = "tokens.txt"
+SV_LOCK = threading.Lock()
+SV_RECOG = None
+SV_LAST_ERROR = ""
+
+
+def _voice_settings() -> dict:
+    try:
+        import laap_dive_settings as _S  # noqa: PLC0415
+        return (_S.load().get("voice") or {})
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def asr_engine() -> str:
+    """当前选的转写引擎：auto | server | sensevoice。环境变量优先（测试/排障用）。"""
+    e = (os.environ.get("LAAP_DIVE_ASR_ENGINE") or "").strip().lower()
+    if not e:
+        e = str(_voice_settings().get("asr_engine") or "auto").strip().lower()
+    return e if e in ("auto", "server", "sensevoice") else "auto"
+
+
+def _sensevoice_candidates() -> list[Path]:
+    """模型可能在哪：<LAAP_ROOT>/models/sense-voice → D:\\LAAP\\models\\sense-voice → ~/.laap/models/sense-voice。
+
+    为什么要多条：打包版启动器会把 LAAP_ROOT 指到 D:\\LAAP\\dist\\laap-dive（包自己的目录），
+    而模型是装在本机 D:\\LAAP\\models 里的——只认 LAAP_ROOT 会让包版看不到模型。
+    """
+    out: list[Path] = []
+    root = os.environ.get("LAAP_ROOT") or r"D:\LAAP"
+    for p in (Path(root) / "models" / "sense-voice", Path(r"D:\LAAP\models\sense-voice"),
+              Path.home() / ".laap" / "models" / "sense-voice"):
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def sensevoice_dir() -> Path:
+    """模型目录：LAAP_DIVE_SENSEVOICE_DIR 写了就只认它（指错了就该报错，不悄悄找别的）；
+    没写就在候选里找第一个真有模型文件的，都没有则返回首选路径（给错误信息用）。"""
+    env = (os.environ.get("LAAP_DIVE_SENSEVOICE_DIR") or "").strip()
+    if env:
+        return Path(env)
+    cands = _sensevoice_candidates()
+    for d in cands:
+        if (d / SV_MODEL_FILE).is_file() and (d / SV_TOKENS_FILE).is_file():
+            return d
+    return cands[0]
+
+
+def sensevoice_ready() -> tuple[bool, str]:
+    """(能不能用, 原因)。只查文件与模块在不在——不在这里加载模型。"""
+    d = sensevoice_dir()
+    model, tokens = d / SV_MODEL_FILE, d / SV_TOKENS_FILE
+    if not model.is_file() or not tokens.is_file():
+        return False, f"模型不在 {d}（缺 {SV_MODEL_FILE} 或 {SV_TOKENS_FILE}）"
+    try:
+        import sherpa_onnx  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        return False, f"sherpa_onnx 不可用：{type(exc).__name__}"
+    return True, ""
+
+
+def _sensevoice_recognizer():
+    """懒加载单例。返回 (recognizer, error)。"""
+    global SV_RECOG, SV_LAST_ERROR
+    if SV_RECOG is not None:
+        return SV_RECOG, ""
+    ok, why = sensevoice_ready()
+    if not ok:
+        SV_LAST_ERROR = why
+        return None, why
+    with SV_LOCK:
+        if SV_RECOG is not None:
+            return SV_RECOG, ""
+        try:
+            import sherpa_onnx  # noqa: PLC0415
+            d = sensevoice_dir()
+            SV_RECOG = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(d / SV_MODEL_FILE), tokens=str(d / SV_TOKENS_FILE),
+                num_threads=4, language="auto", use_itn=True,
+            )
+            SV_LAST_ERROR = ""
+            return SV_RECOG, ""
+        except Exception as exc:  # noqa: BLE001
+            SV_LAST_ERROR = f"{type(exc).__name__}: {exc}"
+            return None, SV_LAST_ERROR
+
+
+def _wav_to_float(wav_bytes: bytes):
+    """WAV → (rate, float32 samples)。只认 16-bit PCM；多声道取均值混单声道。"""
+    import numpy as np  # noqa: PLC0415
+    with wave.open(io.BytesIO(wav_bytes), "rb") as r:
+        if r.getsampwidth() != 2:
+            raise ValueError("只支持 16-bit PCM WAV")
+        rate = r.getframerate()
+        ch = r.getnchannels()
+        pcm = r.readframes(r.getnframes())
+    x = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
+    if ch > 1:
+        x = x[: len(x) - len(x) % ch].reshape(-1, ch).mean(axis=1)
+    return rate, x
+
+
+def _asr_sensevoice(wav_bytes: bytes) -> tuple[str, str]:
+    """进程内 SenseVoice 转写。返回 (text, error)。"""
+    rec, err = _sensevoice_recognizer()
+    if rec is None:
+        return "", err
+    try:
+        rate, samples = _wav_to_float(wav_bytes)
+        if samples.size == 0:
+            return "", "空音频"
+        with SV_LOCK:                     # 一个 recognizer 不并发 decode
+            stream = rec.create_stream()
+            stream.accept_waveform(rate, samples)
+            rec.decode_stream(stream)
+            text = str(stream.result.text or "").strip()
+        return text, ""
+    except Exception as exc:  # noqa: BLE001
+        return "", f"{type(exc).__name__}: {exc}"
+
+
+def _asr_server(wav_bytes: bytes, language: str = "zh", timeout: float = 30.0) -> tuple[str, str]:
     import base64 as _b64
 
-    if requests is None or not wav_bytes:
-        return ""
+    if requests is None:
+        return "", "requests 不可用"
     try:
         r = _sess().post(BASE + "/asr", json={"b64": _b64.b64encode(wav_bytes).decode(), "language": language},
                          timeout=(2, timeout))
         if r.status_code != 200:
-            return ""
+            return "", f"HTTP {r.status_code}"
         d = r.json()
-        return str(d.get("text") or "").strip() if d.get("ok") else ""
-    except Exception:  # noqa: BLE001
-        return ""
+        if not d.get("ok"):
+            return "", str(d.get("error") or "server said not ok")
+        return str(d.get("text") or "").strip(), ""
+    except Exception as exc:  # noqa: BLE001
+        return "", f"{type(exc).__name__}: {exc}"
+
+
+def asr_wav_verbose(wav_bytes: bytes, language: str = "zh", timeout: float = 30.0, engine: str | None = None) -> dict:
+    """WAV → {"text", "engine", "error"}。engine=None 用设置。auto: SenseVoice 就绪走它，否则 server。"""
+    if not wav_bytes:
+        return {"text": "", "engine": "", "error": "空音频"}
+    eng = (engine or asr_engine()).lower()
+    if eng == "sensevoice":
+        text, err = _asr_sensevoice(wav_bytes)
+        return {"text": text, "engine": "sensevoice", "error": err}
+    if eng == "auto":
+        ok, _why = sensevoice_ready()
+        if ok:
+            text, _err = _asr_sensevoice(wav_bytes)
+            if text:
+                return {"text": text, "engine": "sensevoice", "error": ""}
+            # SenseVoice 没出字（静音/单独失败）→ 退 server 再试一次
+        text, err = _asr_server(wav_bytes, language, timeout)
+        return {"text": text, "engine": "server", "error": err}
+    text, err = _asr_server(wav_bytes, language, timeout)
+    return {"text": text, "engine": "server", "error": err}
+
+
+def asr_wav(wav_bytes: bytes, language: str = "zh", timeout: float = 30.0) -> str:
+    """WAV → 文字。失败返回空串（调用方说「没听清」）。"""
+    return str(asr_wav_verbose(wav_bytes, language, timeout).get("text") or "")
 
 
 def _unpack(body: bytes) -> tuple[dict, bytes]:
@@ -149,8 +311,10 @@ def rms(chunk: bytes) -> float:
 
 def info() -> dict:
     h = health()
+    sv_ok, sv_why = sensevoice_ready()
     out = {"base": BASE, "ok": bool(h.get("ok")), "asr_loaded": h.get("asr_loaded"),
-           "tts_loaded": h.get("tts_loaded")}
+           "tts_loaded": h.get("tts_loaded"), "asr_engine": asr_engine(),
+           "sensevoice": {"ready": sv_ok, "dir": str(sensevoice_dir()), "reason": sv_why}}
     if h.get("error"):
         out["error"] = h["error"]
     return out
