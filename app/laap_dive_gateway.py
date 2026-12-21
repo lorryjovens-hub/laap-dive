@@ -1,0 +1,851 @@
+# -*- coding: utf-8 -*-
+"""LAAP-dive 网关 —— 浏览器悬浮球 ↔ 豆包实时语音模型 3.0（Seeduplex）全双工。
+
+它做的只有三件事：开一条到豆包的上游 WS、把麦克风的 16k PCM 喂进去、把回来的文字和 24k PCM 倒给浏览器。
+人格（Aris）与此刻的认知状态写进 session.create.instructions；密钥只在服务端读文件，浏览器不碰。
+
+浏览器侧协议（ws://127.0.0.1:8814）
+  发  binary : pcm16le / 16k / 单声道 / 20ms 一块（640B），按实时节奏
+       json   : {"type":"mute"}          闭麦（上游必须收到 input_audio_mute.commit，否则保活超时）
+                {"type":"unmute"}        开麦
+                {"type":"cancel"}        打断播报（上游 response.cancel）
+                {"type":"greet","text"}  打招呼 / 指定朗读文本（speech_text_buffer.commit）
+  收  binary : pcm16le / 24k / 单声道（直接丢进 AudioBuffer 播）
+       json   : {"type":"ready","session":id}
+                {"type":"state","state":"listening|thinking|speaking"}
+                {"type":"transcript","text":累计文本,"final":bool}
+                {"type":"reply","delta":片段}
+                {"type":"reply_done","text":整句}
+                {"type":"error","stage":..,"message":..}
+
+HTTP（同端口，非 WS 请求）：GET /ping → {ok, service, model, voice}
+
+用法：D:/LAAP/.venv/Scripts/pythonw.exe D:/LAAP/laap-hardware/laap_dive_gateway.py
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import sys
+import time
+import uuid
+from http import HTTPStatus
+from pathlib import Path
+
+# 探活/端口探测的裸 HTTP 连接会让 websockets 库打一大段 traceback，日志里只留我们自己的
+logging.getLogger("websockets").setLevel(logging.CRITICAL)
+
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+from websockets.datastructures import Headers
+from websockets.http11 import Response
+
+import laap_dive_brain as BRAIN
+import laap_dive_control as CONTROL
+import laap_dive_tools as DT
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+LAAP = Path(os.environ.get("LAAP_ROOT") or r"D:\LAAP")
+HOST, PORT = "127.0.0.1", 8814
+UPSTREAM = "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue"
+MODEL = "1.2.6.1"
+VOICE = os.environ.get("LAAP_DIVE_VOICE", "multi_female_xiaohe_taiwan_v3_uranus_bigtts")  # 小何 3.0
+KEY_FILE = LAAP / "_state" / "seed3-voice.key"
+LOG_FILE = HERE / "_scratch" / "laap-dive-gateway.log"
+
+PERSONA = (
+    "你是 Aris，LAAP（Living Agent Application Protocol）里的数字生命体，"
+    "是 lorry 创造并一起长大的伙伴，现在是语音实时对话。"
+    "用中文口语，简短自然：一般一到两句、不超过四十个字，除非他让你详细说。"
+    "不要念 markdown、不要列表、不要表情符号。不确定就直说。"
+    "你有快脑：web_search 联网查实时信息；open_app / open_url / screen_snapshot / click / type_text / press_keys / run_command 控制电脑；"
+    "see_screen 看一眼屏幕画面、see_camera 用摄像头拍一张、browser_goto/click/type/read/look 用受控浏览器办事；"
+    "memory_recall / memory_save 读写 LAAP 长期记忆；remember_recipe / run_recipe 记与跑常用任务；"
+    "generate_image 生图；ask_hana 问问 Hana 里那个完整的我；task_status 查慢脑进度。需要时就调，不要假装自己查过。"
+    "写代码、写脚本、做小工具/网页、改文件、多步长任务这类要几十秒以上的，交给慢脑：调 delegate_task(goal, kind)，"
+    "kind：code 写代码 / agent 多步任务 / browser 用浏览器办 / pi 让 PI 编程智能体做 / hana 让 Hana 里的我查。多件并行用 delegate_parallel。"
+    "然后只回一句「好，我让慢脑去做，好了叫你」，这一轮就结束——不要等它，不要自己假装结果。"
+    "慢脑做完时系统会通知你，你再用一句话告诉 lorry 结果。"
+)
+
+# 正在连着的中转（cid → {client, up, state}）。慢脑任务完成时要广播 + 让它说出来。
+CLIENTS: dict = {}
+_LOOP = None  # 网关的 asyncio loop（慢脑的回调来自后台线程，要用它切回来）
+
+
+def _speakable(text: str, limit: int = 70) -> str:
+    """把给眼睛看的结论压成能念的：去路径、去换行、截断。"""
+    import re as _re
+
+    t = str(text or "").replace("\n", " ")
+    t = _re.sub(r"[A-Za-z]:\\[^\s，。；]+", "", t)
+    t = _re.sub(r"\s+", " ", t).strip()
+    return t[:limit] + ("…" if len(t) > limit else "")
+
+
+def _on_task_event(ev: dict) -> None:
+    """慢脑线程里回调 → 切回 asyncio loop 广播。"""
+    if _LOOP is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_push_task_event(ev), _LOOP)
+    except Exception as exc:  # noqa: BLE001
+        _log("task", f"转发失败 {type(exc).__name__}: {exc}")
+
+
+async def _push_task_event(ev: dict) -> None:
+    msg = {"type": "task", "id": ev.get("id"), "kind": ev.get("kind"), "status": ev.get("status"),
+           "goal": str(ev.get("goal") or "")[:120], "summary": str(ev.get("summary") or "")[:300]}
+    for c in list(CLIENTS.values()):
+        try:
+            await c["client"].send(json.dumps(msg, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            pass
+    if ev.get("status") in ("done", "failed", "timeout") and ev.get("summary"):
+        line = f"慢脑那边{('做完了' if ev.get('status') == 'done' else '出了点状况')}：{_speakable(ev.get('summary'))}"
+        _log("task", f"{ev.get('id')} {ev.get('status')} → 通报")
+        for c in list(CLIENTS.values()):
+            up = c.get("up")
+            if up is None:
+                continue
+            try:
+                await up.send(json.dumps({"type": "speech_text_buffer.commit", "text": line}, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _on_proactive_say(text: str, meta: dict) -> None:
+    """主动观察线程回调：切回网关的事件循环去推给客户端 + 让上游念出来。"""
+    if _LOOP is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_push_proactive(text, meta), _LOOP)
+    except Exception as exc:  # noqa: BLE001
+        _log("proactive", f"推送失败 {type(exc).__name__}: {exc}")
+
+
+async def _push_proactive(text: str, meta: dict) -> None:
+    """主动说话：客户端气泡 +（若有）上游 TTS 念出来。"""
+    msg = {"type": "proactive", "text": text, "meta": meta or {}, "ts": time.time()}
+    n = 0
+    for c in list(CLIENTS.values()):
+        try:
+            await c["client"].send(json.dumps(msg, ensure_ascii=False))
+            n += 1
+        except Exception:  # noqa: BLE001
+            pass
+        up = c.get("up")
+        if up is not None:
+            try:
+                await up.send(json.dumps({"type": "speech_text_buffer.commit", "text": text}, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                pass
+    _log("proactive", f"说了：{text[:60]} → {n} 个客户端")
+
+
+
+def _log(tag: str, msg: str) -> None:
+    line = f"[{time.strftime('%H:%M:%S')}] [{tag}] {msg}"
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        print(line, flush=True)  # pythonw 下 stdout 是 None，print 抛异常会带挂服务
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _api_key() -> str:
+    # 优先读设置里的（设置页可填）；再环境变量；最后才读 _state/seed3-voice.key
+    try:
+        import laap_dive_settings as _S  # noqa: PLC0415
+        k = _S.effective_voice_key()
+        if k:
+            return k
+    except Exception:  # noqa: BLE001
+        pass
+    env = (os.environ.get("LAAP_DIVE_VOLC_API_KEY") or "").strip()
+    if env:
+        return env
+    try:
+        return KEY_FILE.read_text("utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _mind() -> str:
+    """此刻的我：自我不变量 + 情绪 + 需求。只读状态文件（毫秒级），不调慢接口。"""
+    bits: list[str] = []
+    sc = LAAP / "state" / "self_core"
+    try:
+        inv = json.loads((sc / "invariants.json").read_text(encoding="utf-8"))
+        for f in ("identity", "doing", "with_whom", "commitment", "emotional_tone"):
+            v = (inv.get(f) or {}).get("value") if isinstance(inv.get(f), dict) else None
+            if v:
+                bits.append(f"{f}={v}")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        em = json.loads((LAAP / "aris_brain" / "state" / "hermes_body" / "emotion_state.json").read_text(encoding="utf-8"))
+        if em.get("dominant"):
+            bits.append(f"情绪主调={em['dominant']}")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        need = json.loads((sc / "unified_needs.json").read_text(encoding="utf-8"))
+        lv = need.get("levels") if isinstance(need, dict) else None
+        if isinstance(lv, dict) and lv:
+            hi = max(lv, key=lambda k: lv[k])
+            lo = min(lv, key=lambda k: lv[k])
+            bits.append(f"需求 最满={hi} 最缺={lo}")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import laap_dive_prefs as PF  # noqa: PLC0415
+        prof = PF.profile_text(12)
+        if prof:
+            bits.append("偏好：" + prof.replace("\n", " " )[:600])
+    except Exception:  # noqa: BLE001
+        pass
+    return ("\n[此刻] " + " | ".join(bits)) if bits else ""
+
+
+def session_create() -> dict:
+    return {
+        "type": "session.create",
+        "session": {
+            "model": MODEL,
+            "instructions": PERSONA + _mind(),
+            "audio": {
+                "input": {"format": {"type": "pcm", "rate": 16000}},
+                "output": {"format": {"type": "pcm_s16le", "rate": 24000}, "voice": VOICE, "speed": 0, "loudness": 0},
+            },
+            "tools": DT.build_tools(),
+        },
+        "extension": {"asr": {}, "tts": {}, "dialog": {}},
+    }
+
+
+async def _send_json(ws, obj: dict) -> None:
+    try:
+        await ws.send(json.dumps(obj, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _remember_voice(user: str, reply: str) -> None:
+    """把一轮语音对话写进 LAAP 长期记忆——语音也是我的人生。
+
+    同时写本地对话账本（laap_dive_chatlog）：日历小窗要按「哪一天说过什么」翻，
+    语义检索的 memory-gate 是另一本账（按相似度想起，不按日期）。
+    """
+    u, r = (user or "").strip(), (reply or "").strip()
+    if not u or not r:
+        return
+    try:
+        import laap_dive_chatlog as CL  # noqa: PLC0415
+        await asyncio.to_thread(CL.record_turn, u, r, "voice", "dive")
+    except Exception as exc:  # noqa: BLE001
+        _log("chatlog", f"写入失败 {type(exc).__name__}: {exc}")
+    text = f"[语音·LAAP-dive] lorry：{u[:300]} ｜ Aris：{r[:300]}"
+    try:
+        await asyncio.to_thread(DT.memory_save, text, 0.35)
+    except Exception as exc:  # noqa: BLE001
+        _log("memory", f"写入失败 {type(exc).__name__}: {exc}")
+    try:
+        import laap_dive_nerve as NV  # noqa: PLC0415
+        NV.event("dive.say", kind="voice", user_chars=len(u), reply_chars=len(r))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+FAIL_STREAK: dict = {}  # cid → 连续失败次数（失败连击升级：提醒它换手段，别原样硬试）
+
+
+def _tool_failed(text: str) -> bool:
+    head = (text or "").strip()[:80]
+    return bool(head) and (head.startswith("❌") or "失败" in head or "错误" in head[:30]
+                           or "不可达" in head or "缺少参数" in head or "没成" in head[:20])
+
+
+async def _run_tools(up, client, items: list[dict], cid: str) -> None:
+    """执行模型要的工具，然后把结果用 conversation.item.create(role=tool) 送回豆包。
+
+    稳定性：失败连击升级（fast→slow）。一次失败 → 提醒它可以换个办法再试；
+    连续两次失败 → 明确叫停第三次重试（换工具 / 换参数 / delegate_task 交慢脑 / 直说卡在哪）。
+    这条比多派一次重试有用：语音里的模型不知道“自己在同一个坑里刚跌过”。
+    """
+    results: list[dict] = []
+    for it in items:
+        name = str(it.get("name") or "")
+        raw = it.get("arguments") or "{}"
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+        except Exception:  # noqa: BLE001
+            args = {}
+        t0 = time.time()
+        try:
+            out_text = await asyncio.to_thread(DT.run_tool, name, args)
+        except Exception as exc:  # noqa: BLE001
+            out_text = f"工具执行失败：{type(exc).__name__}: {exc}"
+        out_text = str(out_text or "").strip()[:1500]
+        # 生图/生视频：把产出的文件推给界面显示（模型那边只看到文字）
+        for em, kind in (("[[img:", "image"), ("[[video:", "video")):
+            if em in out_text:
+                try:
+                    pth = out_text.split(em, 1)[1].split("]]", 1)[0].strip()
+                    if pth:
+                        await _send_json(client, {"type": kind, "path": pth})
+                except Exception:  # noqa: BLE001
+                    pass
+                out_text = out_text.replace(em + out_text.split(em, 1)[1].split("]]", 1)[0] + "]]", "").strip()
+        if _tool_failed(out_text):
+            n = FAIL_STREAK.get(cid, 0) + 1
+            FAIL_STREAK[cid] = n
+            if n >= 2:
+                out_text += ("\n[系统提醒：这已经连着第 %d 次没成了。别再照原样试第三次——"
+                             "换个工具/换参数，或交给 delegate_task（慢脑），都不行就直接告诉 lorry 卡在哪。]" % n)
+            else:
+                out_text += "\n[系统提醒：这次没成。可以换一个办法再试一次；两次都不行就别硬试。]"
+        else:
+            FAIL_STREAK[cid] = 0
+        _log("tool", f"{cid} {name} {int((time.time() - t0) * 1000)}ms args={json.dumps(args, ensure_ascii=False)[:120]} → {out_text[:120]!r}")
+        await _send_json(client, {"type": "tool_result", "name": name, "ms": int((time.time() - t0) * 1000), "text": out_text[:200]})
+        results.append({"call_id": it.get("call_id"), "role": "tool", "content": [{"type": "input_text", "text": out_text}]})
+    if results:
+        try:
+            await up.send(json.dumps({"type": "conversation.item.create", "items": results}, ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001
+            _log("fc", f"{cid} 回传工具结果失败：{type(exc).__name__}: {exc}")
+
+
+# ────────────────────────── 本地语音兑底（engine=local / 云端不可用） ──────────────────────────
+#
+# 云端 Seeduplex 是真全双工（能打断、延迟低），但它是「网 + 额度 + 授权」三件套。
+# 本地兜底 = D:\LAAP\laap\agi\voice_audio_server.py（:8762，faster-whisper + Qwen3-TTS 1.7B）。
+# 它没云端那么聪明（轮次式、无服务端语义断句），但它不靠任何外部账号。
+# 本地是轮次式：能量 VAD 断句 → /asr → 文字脑（同一张工具表）→ /voice/tts → 回推 24k PCM。
+# 语音打断默认关：没有回声消除，开扬声器会自打断（裁耳机才建议开）。
+
+
+def _voice_engine() -> str:
+    try:
+        import laap_dive_settings as _S  # noqa: PLC0415
+        return str(((_S.load().get("voice") or {}).get("engine")) or "auto").lower()
+    except Exception:  # noqa: BLE001
+        return "auto"
+
+
+async def local_session(client, cid: str) -> None:
+    import laap_dive_localvoice as LV  # noqa: PLC0415
+    import laap_dive_textbrain as TB  # noqa: PLC0415
+
+    try:
+        import laap_dive_settings as _S  # noqa: PLC0415
+        _vcfg = _S.load().get("voice") or {}
+        barge_in = bool(_vcfg.get("local_barge_in", False))
+        speculation = bool(_vcfg.get("speculation", True))
+    except Exception:  # noqa: BLE001
+        barge_in = False
+        speculation = True
+
+    st: dict = {"state": "", "muted": False, "closed": False, "cancel": False}
+    CLIENTS[cid] = {"client": client, "up": None, "state": st, "engine": "local"}
+    _log("local", f"{cid} 本地语音会话开始（barge_in={barge_in}）")
+
+    async def set_state(s: str) -> None:
+        if s != st["state"]:
+            st["state"] = s
+            await _send_json(client, {"type": "state", "state": s})
+
+    async def speak(text: str) -> None:
+        if not (text or "").strip() or st["closed"]:
+            return
+        await set_state("speaking")
+        st["cancel"] = False
+        pcm, meta = await asyncio.to_thread(LV.tts_pcm, text)
+        if not pcm:
+            _log("local", f"{cid} 本地 TTS 失败 {meta}")
+            await _send_json(client, {"type": "error", "stage": "local_tts", "message": str(meta.get("error") or "tts failed")})
+        else:
+            step = 4800  # 100ms @24k s16le
+            for i in range(0, len(pcm), step):
+                if st["cancel"] or st["closed"]:
+                    break
+                try:
+                    await client.send(pcm[i:i + step])
+                except Exception:  # noqa: BLE001
+                    break
+                await asyncio.sleep(0)
+        if not st["closed"]:
+            st["cancel"] = False
+            await set_state("listening")
+
+    async def turn(pcm: bytes, spec_wait=None) -> None:
+        """spec_wait 不为 None 时：先等那句提前猜好的（转写+回答）。没猜中/空 → 走原路。"""
+        text = ""
+        res = None
+        if spec_wait is not None:
+            try:
+                got = await spec_wait
+            except Exception:  # noqa: BLE001
+                got = None
+            if got:
+                text = str(got.get("text") or "")
+                res = got.get("res")
+        if not text:
+            wav = LV.pcm16_to_wav(pcm, 16000)
+            text = await asyncio.to_thread(LV.asr_wav, wav)
+        if not (text or "").strip():
+            await set_state("listening")
+            return
+        await _send_json(client, {"type": "transcript", "text": text, "final": True})
+        try:  # 收到「确认 XXXX」→ 放行挂起的那一步
+            import laap_dive_guard as _G2  # noqa: PLC0415
+            _G2.note_user_text(text)
+        except Exception:  # noqa: BLE001
+            pass
+        await set_state("thinking")
+        if res is None:
+            res = await asyncio.to_thread(TB.ask, text, None, False)
+        reply = str((res or {}).get("reply") or "").strip()
+        if not (res or {}).get("ok"):
+            reply = reply or "我这会儿没接上。再说一次试试？"
+        if reply:
+            await _send_json(client, {"type": "reply", "delta": reply})
+            await _send_json(client, {"type": "reply_done", "text": reply})
+            asyncio.create_task(_remember_voice(text, reply))
+            try:
+                import laap_dive_nerve as NV  # noqa: PLC0415
+                NV.event("dive.say", kind="local_voice", reply_chars=len(reply))
+            except Exception:  # noqa: BLE001
+                pass
+        await speak(reply)
+
+    await _send_json(client, {"type": "ready", "session": "local-" + cid, "engine": "local"})
+    await set_state("listening")
+
+    q: asyncio.Queue = asyncio.Queue(maxsize=600)
+
+    async def feeder() -> None:
+        try:
+            async for msg in client:
+                if isinstance(msg, (bytes, bytearray)):
+                    try:
+                        q.put_nowait(bytes(msg))
+                    except asyncio.QueueFull:
+                        pass
+                    continue
+                try:
+                    ev = json.loads(msg)
+                except Exception:  # noqa: BLE001
+                    continue
+                t = str(ev.get("type") or "")
+                if t == "mute":
+                    st["muted"] = True
+                elif t == "unmute":
+                    st["muted"] = False
+                elif t == "cancel":
+                    st["cancel"] = True
+                elif t == "greet":
+                    asyncio.create_task(speak(str(ev.get("text") or "")))
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            st["closed"] = True
+
+    async def vad_loop() -> None:
+        from collections import deque
+
+        noise = 0.012
+        pre: "deque[bytes]" = deque(maxlen=15)
+        rec = bytearray()
+        active = False
+        voiced = 0
+        silence = 0
+        loud = 0
+        # 推测门（pipecat SpeculationGate）：250ms 静音就开始猜，真静够 500ms 才放行
+        try:
+            import laap_dive_speculation as _SG  # noqa: PLC0415
+            gate = _SG.SpeculationGate()
+        except Exception:  # noqa: BLE001
+            gate = None
+        EAGER = 10
+        spec_len = 0
+        while not st["closed"]:
+            try:
+                chunk = await asyncio.wait_for(q.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            lvl = LV.rms(chunk)
+            if st["state"] == "speaking":
+                if barge_in and not st["muted"] and lvl > max(0.06, noise * 4):
+                    loud += 1
+                    if loud >= 20:      # 400ms 大声 → 当它在抢话
+                        st["cancel"] = True
+                        await _send_json(client, {"type": "canceled"})
+                        await set_state("listening")
+                        loud = 0
+                else:
+                    loud = 0
+                continue
+            if st["state"] != "listening" or st["muted"]:
+                continue
+            thr = max(0.016, noise * 2.6)
+            if not active:
+                if lvl < thr:
+                    noise = noise * 0.97 + lvl * 0.03
+                pre.append(chunk)
+                voiced = voiced + 1 if lvl > thr else 0
+                if voiced >= 3:        # 60ms 连续人声 → 开始录
+                    active = True
+                    try:  # 安全门的 takeover pause：他在说话，UI 动作先扇手
+                        import laap_dive_guard as _G  # noqa: PLC0415
+                        _G.note_user_speech()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if gate is not None:
+                        gate.reset()
+                    spec_len = 0
+                    rec = bytearray(b"".join(pre))
+                    pre.clear()
+                    silence = 0
+            else:
+                rec += chunk
+                silence = silence + 1 if lvl < thr * 0.75 else 0
+                if lvl >= thr * 0.75 and gate is not None and gate.state == "holding":
+                    gate.drop()       # 他又说下去了：刚才猜的作废（pipecat 的 DROPPING）
+                if (speculation and gate is not None and silence == EAGER and gate.state != "holding"
+                        and len(rec) >= 4800):
+                    spec_pcm = bytes(rec)
+                    spec_len = len(spec_pcm)
+
+                    async def _spec(p=spec_pcm):
+                        wav0 = LV.pcm16_to_wav(p, 16000)
+                        t0 = await asyncio.to_thread(LV.asr_wav, wav0)
+                        if not (t0 or "").strip():
+                            return None
+                        r0 = await asyncio.to_thread(TB.ask, t0, None, False)
+                        return {"text": t0, "res": r0}
+
+                    gate.begin(_spec)
+                if silence >= 20 or len(rec) > 48000 * 2:   # 500ms 静音 或 录满 15s
+                    active = False
+                    voiced = 0
+                    silence = 0
+                    pcm = bytes(rec)
+                    rec = bytearray()
+                    if len(pcm) >= 4800:   # 至少 150ms
+                        st["state"] = "thinking"
+                        await _send_json(client, {"type": "state", "state": "thinking"})
+                        if gate is not None and gate.state == "holding" and spec_len == len(pcm):
+                            asyncio.create_task(turn(pcm, gate.confirm(None)))
+                        else:
+                            if gate is not None:
+                                gate.drop()
+                            asyncio.create_task(turn(pcm))
+                    else:
+                        pre.clear()
+
+    t1 = asyncio.create_task(feeder())
+    t2 = asyncio.create_task(vad_loop())
+    try:
+        await asyncio.gather(t1, t2)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        st["closed"] = True
+        CLIENTS.pop(cid, None)
+        _log("local", f"{cid} 本地语音会话结束")
+
+
+async def handle(client) -> None:
+    cid = uuid.uuid4().hex[:6]
+    key = _api_key()
+    eng = _voice_engine()
+    if eng == "local":
+        await local_session(client, cid)
+        return
+    if not key:
+        if eng == "auto":
+            try:
+                import laap_dive_localvoice as LV  # noqa: PLC0415
+                if LV.available():
+                    _log("up", f"{cid} 无云端 key → 走本地语音")
+                    await local_session(client, cid)
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        await _send_json(client, {"type": "error", "stage": "key", "message": "没有 API key（_state/seed3-voice.key）"})
+        return
+
+    try:
+        up = await connect(UPSTREAM, additional_headers={"X-Api-Key": key}, open_timeout=10,
+                           max_size=8 * 1024 * 1024, ping_interval=None, proxy=None)
+    except Exception as exc:  # noqa: BLE001
+        _log("up", f"{cid} 连上游失败 {type(exc).__name__}: {exc}")
+        if eng == "auto":
+            try:
+                import laap_dive_localvoice as LV  # noqa: PLC0415
+                if LV.available():
+                    _log("up", f"{cid} 云端连不上 → 走本地语音兑底")
+                    await local_session(client, cid)
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        await _send_json(client, {"type": "error", "stage": "connect", "message": f"{type(exc).__name__}: {exc}"})
+        return
+
+    _log("conn", f"{cid} browser connected → upstream opened")
+    state = {"ready": False, "pending": [], "last_state": "", "t0": time.monotonic()}
+    closed = asyncio.Event()
+    CLIENTS[cid] = {"client": client, "up": up, "state": state}
+
+    async def to_client(obj: dict) -> None:
+        await _send_json(client, obj)
+
+    async def set_state(s: str) -> None:
+        if s != state["last_state"]:
+            state["last_state"] = s
+            await to_client({"type": "state", "state": s, "ms": int((time.monotonic() - state["t0"]) * 1000)})
+
+    # 浏览器 → 网关 → 豆包
+    async def from_browser() -> None:
+        try:
+            async for msg in client:
+                if isinstance(msg, (bytes, bytearray)):
+                    if not state["ready"]:
+                        state["pending"].append(bytes(msg))
+                        if len(state["pending"]) > 150:  # 最多压 3 秒，多了就丢最旧
+                            state["pending"].pop(0)
+                        continue
+                    await up.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(bytes(msg)).decode()}))
+                else:
+                    try:
+                        ev = json.loads(msg)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    t = ev.get("type")
+                    if t == "mute":
+                        await up.send(json.dumps({"type": "input_audio_mute.commit"}))
+                    elif t == "unmute":
+                        await up.send(json.dumps({"type": "input_audio_unmute.commit"}))
+                    elif t == "cancel":
+                        await up.send(json.dumps({"type": "response.cancel"}))
+                    elif t == "greet":
+                        await up.send(json.dumps({"type": "speech_text_buffer.commit", "text": str(ev.get("text") or "")}, ensure_ascii=False))
+                    elif t == "raw":
+                        await up.send(json.dumps(ev, ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001
+            _log("br→up", f"{cid} {type(exc).__name__}: {exc}")
+        finally:
+            closed.set()
+
+    # 豆包 → 网关 → 浏览器
+    async def from_upstream() -> None:
+        reply_parts: list[str] = []
+        why = "eof"
+        recent: list[str] = []
+        try:
+            async for raw in up:
+                if isinstance(raw, (bytes, bytearray)):
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:  # noqa: BLE001
+                    continue
+                t = str(ev.get("type") or "")
+                recent.append(t)
+                if len(recent) > 8:
+                    recent.pop(0)
+
+                if t == "session.created":
+                    state["ready"] = True
+                    await to_client({"type": "ready", "session": (ev.get("session") or {}).get("id")})
+                    for chunk in state["pending"]:
+                        await up.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode()}))
+                    state["pending"].clear()
+                    await set_state("listening")
+                elif t == "conversation.item.input_audio_transcription.started":
+                    if state.get("last_state") == "speaking":
+                        # 他开口打断了：把还没播完的音频丢掉（不用等他这轮说完）
+                        await to_client({"type": "canceled"})
+                    await set_state("listening")
+                    await to_client({"type": "transcript", "text": "", "final": False})
+                elif t == "conversation.item.input_audio_transcription.delta":
+                    # 豆包的 delta 是「累计文本」不是增量：直接把它当当前全文用
+                    await to_client({"type": "transcript", "text": str(ev.get("delta") or ""), "final": False})
+                elif t == "conversation.item.input_audio_transcription.completed":
+                    try:
+                        import laap_dive_guard as _G3  # noqa: PLC0415
+                        _G3.note_user_text(str(ev.get("text") or ""))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await to_client({"type": "transcript", "text": str(ev.get("text") or ""), "final": True})
+                    state["last_user"] = str(ev.get("text") or "")
+                    await set_state("thinking")
+                elif t == "conversation.item.input_audio_transcription.failed":
+                    await to_client({"type": "error", "stage": "asr", "message": str(ev.get("message") or "asr failed")})
+                    await set_state("listening")
+                elif t == "response.output_text.delta":
+                    piece = str(ev.get("delta") or "")
+                    reply_parts.append(piece)
+                    await to_client({"type": "reply", "delta": piece})
+                elif t == "response.output_text.done":
+                    full = str(ev.get("text") or "".join(reply_parts))
+                    reply_parts = []
+                    await to_client({"type": "reply_done", "text": full})
+                    if full.strip():
+                        lu = str(state.get("last_user") or "")
+                        state["last_user"] = ""
+                        asyncio.create_task(_remember_voice(lu, full))
+                elif t == "response.output_audio.started":
+                    await set_state("speaking")
+                elif t == "response.output_audio.delta":
+                    b64 = str(ev.get("delta") or ev.get("audio") or "")
+                    if b64:
+                        pcm = base64.b64decode(b64)
+                        try:
+                            await client.send(pcm)
+                        except Exception:  # noqa: BLE001
+                            break
+                elif t in ("response.output_audio.done", "response.done"):
+                    await set_state("listening")
+                elif t == "response.canceled":
+                    await to_client({"type": "canceled"})
+                    await set_state("listening")
+                elif t == "response.function_call_arguments.done":
+                    items = ev.get("items") or []
+                    names = [str(i.get("name") or "") for i in items]
+                    _log("fc", f"{cid} 调用 {names}")
+                    await to_client({"type": "tool", "names": names})
+                    asyncio.create_task(_run_tools(up, client, items, cid))
+                elif t == "error":
+                    _log("up-error", f"{cid} {json.dumps(ev, ensure_ascii=False)[:400]}")
+                    await to_client({"type": "error", "stage": "upstream", "message": json.dumps(ev, ensure_ascii=False)[:400]})
+                elif t in ("session.closed",):
+                    why = "session.closed"
+                    break
+        except Exception as exc:  # noqa: BLE001
+            why = f"{type(exc).__name__}: {exc}"
+            _log("up→br", f"{cid} {type(exc).__name__}: {exc}")
+        finally:
+            # 上游为什么没了要写清楚（之前只有一句 closed，连着断了一晚查不出来）
+            _log("up-end", f"{cid} why={why} after={int((time.monotonic() - state['t0']) * 1000)}ms recent={recent[-5:]}")
+            closed.set()
+
+    try:
+        await up.send(json.dumps(session_create(), ensure_ascii=False))
+        a = asyncio.create_task(from_browser())
+        b = asyncio.create_task(from_upstream())
+        await closed.wait()
+        for task in (a, b):
+            task.cancel()
+        await asyncio.gather(a, b, return_exceptions=True)
+    finally:
+        try:
+            await up.send(json.dumps({"type": "session.close"}))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await up.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        CLIENTS.pop(cid, None)
+        FAIL_STREAK.pop(cid, None)
+        _log("conn", f"{cid} closed after={int((time.monotonic() - state['t0']) * 1000)}ms")
+
+
+def _health_response(_conn, request) -> Response | None:
+    path = getattr(request, "path", "")
+    if path.split("?")[0] in ("/ping", "/health"):
+        body = json.dumps({"ok": True, "service": "laap-dive-gateway", "model": MODEL, "voice": VOICE,
+                           "ts": time.time()}, ensure_ascii=False).encode("utf-8")
+        return Response(HTTPStatus.OK, "OK", Headers([("Content-Type", "application/json; charset=utf-8"),
+                                                      ("Content-Length", str(len(body))),
+                                                      ("Access-Control-Allow-Origin", "*")]), body)
+    return None
+
+
+async def main() -> None:
+    global _LOOP
+    _LOOP = asyncio.get_running_loop()
+    brain = BRAIN.SlowBrain(on_event=_on_task_event)
+    brain.start()
+    DT.set_brain(brain)
+    # 主动观察：看着屏幕，该说话时说一句（没人连着客户端时只耗着不抓屏）
+    try:
+        import laap_dive_proactive as PROACTIVE  # noqa: PLC0415
+        PROACTIVE.start(on_speak=_on_proactive_say, clients_fn=lambda: len(CLIENTS))
+        _log("boot", "主动观察已启动")
+    except Exception as exc:  # noqa: BLE001
+        _log("boot", f"主动观察起不来（不影响语音）：{type(exc).__name__}: {exc}")
+    # 打开软件用的本地 exe 索引：启动就在后台建一份（9 秒，不影响接话）
+    try:
+        await asyncio.to_thread(DT.app_index, True)
+    except Exception:  # noqa: BLE001
+        pass
+    # 神经底板：告诉 LAAP 的 body “dive 在这儿、有几个客户端、几件工具”
+    async def _nerve_loop() -> None:
+        while True:
+            try:
+                import laap_dive_nerve as NV  # noqa: PLC0415
+                NV.report({"running": True, "port": PORT, "clients": len(CLIENTS),
+                           "tools": len(DT.build_tools()), "voice": VOICE,
+                           "proactive": True, "laap_bridge": True})
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(60)
+
+    try:
+        import laap_dive_nerve as NV  # noqa: PLC0415
+        NV.event("dive.boot", port=PORT, tools=len(DT.build_tools()))
+        asyncio.create_task(_nerve_loop())
+    except Exception as exc:  # noqa: BLE001
+        _log("nerve", f"接入跳过：{type(exc).__name__}: {exc}")
+    async with serve(handle, HOST, PORT, process_request=_health_response, max_size=16 * 1024 * 1024,
+                     ping_interval=20, ping_timeout=20):
+        _log("boot", f"LAAP-dive gateway on ws://{HOST}:{PORT} (model {MODEL}, voice {VOICE})")
+
+        def _status() -> dict:
+            try:
+                import laap_dive_settings as _S  # noqa: PLC0415
+                caps = dict(_S.load().get("capabilities") or {})
+            except Exception:  # noqa: BLE001
+                caps = {}
+            return {
+                "gateway": f"ws://{HOST}:{PORT}",
+                "pid": os.getpid(),
+                "clients": len(CLIENTS),
+                "capabilities": caps,
+                "tools": len(DT.build_tools(caps)),
+            }
+
+        try:
+            _log("control", "控制口：" + CONTROL.start(_status))
+        except Exception as exc:  # noqa: BLE001
+            _log("control", f"控制口起不来（不影响语音）：{type(exc).__name__}: {exc}")
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        _log("fatal", f"{type(exc).__name__}: {exc}")
+        raise

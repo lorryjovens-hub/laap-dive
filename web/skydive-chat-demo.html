@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="./laap-icon.png" />
+    <title>Skydive Chat · 悬浮球 + 动效聊天框（临时演示）</title>
+    <style>
+      html, body { margin: 0; height: 100%; }
+      body {
+        background:
+          radial-gradient(900px 520px at 12% 14%, rgba(120, 92, 255, .32), transparent 62%),
+          radial-gradient(760px 460px at 88% 82%, rgba(0, 190, 200, .24), transparent 60%),
+          linear-gradient(140deg, #0b0d1a 0%, #121427 48%, #1b1230 100%);
+        color: #e9e5f6;
+        font: 14px/1.5 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      }
+      body::before {
+        content: ""; position: fixed; inset: 0; pointer-events: none;
+        background-image: linear-gradient(rgba(255,255,255,.05) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.05) 1px, transparent 1px);
+        background-size: 44px 44px; mask-image: radial-gradient(circle at 50% 40%, #000 30%, transparent 85%);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/SkydiveChatDemo.tsx"></script>
+  </body>
+</html>

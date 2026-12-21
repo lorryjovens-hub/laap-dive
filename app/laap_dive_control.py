@@ -1,0 +1,225 @@
+# -*- coding: utf-8 -*-
+"""LAAP-dive 的控制口（http://127.0.0.1:8815，只绑回环）。
+
+网关自己只管语音流；设置面板、小智硬件、别的智能体要读写设置/调工具走这个口：
+  GET  /config    → 设置（密钥只回 has_key）
+  POST /config    → 深合并保存（面板的“应用”按钮）
+  GET  /status    → 网关活着没、能力开关概览
+  POST /tool      → {"name":"see_screen","args":{...}} 跑一个 dive 工具（给小智桥用）
+  GET  /media?path=... → 把 _state/dive-generated 下生成的图给界面看
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import laap_dive_settings as S
+
+HERE = Path(__file__).resolve().parent
+STATE = HERE / "_state"
+GEN_DIR = Path(os.environ.get("LAAP_DIVE_GEN_DIR") or (STATE / "dive-generated"))
+SHOT_DIR = Path(os.environ.get("LAAP_DIVE_SHOT_DIR") or (STATE / "dive-shots"))
+HOST, PORT = "127.0.0.1", int(os.environ.get("LAAP_DIVE_CONTROL_PORT", "8815"))
+
+_ALLOW_MEDIA_DIRS = [GEN_DIR.resolve(), SHOT_DIR.resolve()]
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "LAAPDiveControl/1.0"
+    status_fn: Optional[Callable[[], dict]] = None
+
+    def log_message(self, fmt, *args):  # noqa: D401
+        return  # 安静
+
+    # ── helpers ──
+    def _send(self, code: int, obj: Any) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "content-type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self) -> dict:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            d = json.loads(raw.decode("utf-8")) if raw else {}
+            return d if isinstance(d, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    # ── verbs ──
+    def do_OPTIONS(self):  # noqa: N802
+        self._send(200, {"ok": True})
+
+    def do_GET(self):  # noqa: N802
+        u = urllib.parse.urlparse(self.path)
+        if u.path in ("/config", "/api/config"):
+            return self._send(200, {"ok": True, **S.public_view()})
+        if u.path in ("/status", "/health", "/api/status"):
+            st = {"ok": True, "service": "laap-dive-control", "ts": time.time()}
+            try:
+                if self.status_fn:
+                    st.update(self.status_fn() or {})
+            except Exception as exc:  # noqa: BLE001
+                st["status_error"] = f"{type(exc).__name__}: {exc}"
+            return self._send(200, st)
+        if u.path == "/media":
+            q = urllib.parse.parse_qs(u.query)
+            p = (q.get("path") or [""])[0]
+            return self._serve_media(p)
+        if u.path in ("/history/month", "/api/history/month"):
+            q = urllib.parse.parse_qs(u.query)
+            try:
+                import laap_dive_history as H  # noqa: PLC0415
+                y = int((q.get("y") or [time.strftime("%Y")])[0])
+                m = int((q.get("m") or [time.strftime("%m")])[0])
+                return self._send(200, {"ok": True, **H.month(y, m)})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/history/day", "/api/history/day"):
+            q = urllib.parse.parse_qs(u.query)
+            d = (q.get("d") or [time.strftime("%Y-%m-%d")])[0]
+            try:
+                import laap_dive_history as H  # noqa: PLC0415
+                return self._send(200, {"ok": True, **H.day(d)})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/history/stats", "/api/history/stats"):
+            try:
+                import laap_dive_history as H  # noqa: PLC0415
+                return self._send(200, {"ok": True, **H.stats()})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/proactive", "/api/proactive"):
+            try:
+                import laap_dive_proactive as P  # noqa: PLC0415
+                return self._send(200, {"ok": True, **P.status()})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/screen/tokens", "/api/screen/tokens"):
+            q = urllib.parse.parse_qs(u.query)
+            deep = str((q.get("deep") or ["0"])[0]).lower() in ("1", "true", "yes")
+            try:
+                import laap_dive_screentok as ST  # noqa: PLC0415
+                return self._send(200, {"ok": True, **ST.compile_tokens(deep=deep)})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        self._send(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):  # noqa: N802
+        u = urllib.parse.urlparse(self.path)
+        body = self._body()
+        if u.path in ("/config", "/api/config"):
+            patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
+            patch.pop("ok", None)
+            try:
+                S.save(patch)
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            return self._send(200, {"ok": True, **S.public_view()})
+        if u.path in ("/tool", "/api/tool"):
+            name = str(body.get("name") or "")
+            args = body.get("args") if isinstance(body.get("args"), dict) else {}
+            try:
+                import laap_dive_tools as DT  # noqa: PLC0415
+
+                text = DT.run_tool(name, args)
+                return self._send(200, {"ok": True, "text": str(text)})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(200, {"ok": False, "text": f"工具出错：{type(exc).__name__}: {exc}"})
+        if u.path in ("/say", "/api/say"):
+            # 打字 → 文字脑（同一个人，带工具）。跑在线程池里：一轮可能十几秒，别堵住控制口。
+            text = str(body.get("text") or "").strip()
+            if not text:
+                return self._send(400, {"ok": False, "error": "text 为空"})
+            import concurrent.futures as _cf  # noqa: PLC0415
+            try:
+                import laap_dive_textbrain as TB  # noqa: PLC0415
+                hist = body.get("history") if isinstance(body.get("history"), list) else None
+                with _cf.ThreadPoolExecutor(max_workers=1) as ex:
+                    res = ex.submit(TB.ask, text, hist).result(timeout=180)
+                return self._send(200, res)
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}", "reply": ""})
+        if u.path in ("/screen/annotate", "/api/screen/annotate"):
+            deep = bool(body.get("deep"))
+            try:
+                import laap_dive_screentok as ST  # noqa: PLC0415
+                p = ST.annotate(deep=deep)
+                ok = str(p).lower().endswith((".png", ".jpg", ".jpeg"))
+                return self._send(200, {"ok": ok, "path": p if ok else "", "text": p})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/proactive/config", "/api/proactive/config"):
+            try:
+                import laap_dive_proactive as P  # noqa: PLC0415
+                patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
+                patch = {k: v for k, v in patch.items() if k in P.DEFAULTS}
+                S.save({"proactive": patch})
+                return self._send(200, {"ok": True, **P.cfg()})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        self._send(404, {"ok": False, "error": "not found"})
+
+    def _serve_media(self, path: str) -> None:
+        try:
+            p = Path(path).resolve()
+        except Exception:  # noqa: BLE001
+            return self._send(400, {"ok": False})
+        if not any(str(p).lower().startswith(str(d).lower() + os.sep) for d in _ALLOW_MEDIA_DIRS) or not p.exists():
+            return self._send(403, {"ok": False, "error": "forbidden"})
+        data = p.read_bytes()
+        ctype = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+_SRV: Optional[ThreadingHTTPServer] = None
+_THREAD: Optional[threading.Thread] = None
+
+
+def start(status_fn: Optional[Callable[[], dict]] = None, port: int = PORT) -> str:
+    """后台线程起控制口（幂等）。"""
+    global _SRV, _THREAD
+    if _SRV is not None:
+        return f"http://{HOST}:{port}"
+    _Handler.status_fn = staticmethod(status_fn) if status_fn else None
+    srv = ThreadingHTTPServer((HOST, port), _Handler)
+    srv.daemon_threads = True
+    _SRV = srv
+    _THREAD = threading.Thread(target=srv.serve_forever, name="dive-control", daemon=True)
+    _THREAD.start()
+    return f"http://{HOST}:{port}"
+
+
+def stop() -> None:
+    global _SRV
+    if _SRV is not None:
+        try:
+            _SRV.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        _SRV = None
+
+
+if __name__ == "__main__":
+    print(start(lambda: {"pid": os.getpid()}))
+    while True:
+        time.sleep(3600)

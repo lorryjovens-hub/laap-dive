@@ -1,0 +1,1534 @@
+/**
+ * Skydive Chat —— 悬浮球（点云球）+ 动效聊天框，并「能感知人说话的声音」。
+ *
+ * 球体渲染来自 lorry 给的 ai-thinking-orb-and-input.tsx（见 ./skydiveOrb.ts）；
+ * 这一层做三件事：
+ *   1. 悬浮球：常驻右下角，可点开/收起。四态 idle / listening / thinking / speaking，各有一色。
+ *   2. 动效聊天框：气泡弹性入场 + Aris 回复逐字浮现（原件 mo-w 的做法）。
+ *   3. 感知声音：getUserMedia → AnalyserNode → RMS 电平 → 驱动球壳亮度/半径；无麦回落确定性模拟电平。
+ *
+ * 语音回路两条（见下方 useEffect）：
+ *   diveUrl 有值 → LAAP-dive 网关（Seeduplex 全双工）：麦克风 16k PCM 持续上行，网关回 24k PCM + 文字事件；
+ *   diveUrl 为空 → 旧的一轮一问：录到静音收段 → POST /turn（WAV→Whisper→DeepSeek→TTS）。
+ *
+ * 纪律：电平是连续值，不进 React state（每帧 setState 会把整棵树重渲染），
+ * 只走 ref + CSS 自定义属性 --skc-level。React 只存离散状态（态 / 消息 / 展开）。
+ */
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from "react";
+import { createDottedOrb, type DottedOrb } from "./skydiveOrb";
+import { createDivePlayer, createDiveCapture } from "./diveAudio";
+import "./skydive-chat.css";
+
+export type SkydiveChatState = "idle" | "listening" | "thinking" | "speaking";
+
+export interface ChatMessage {
+  id: string;
+  role: "you" | "aris";
+  text: string;
+  /** 生图/生视频产出的媒体（由 dive 控制口的 /media 端供） */
+  media?: { kind: "image" | "video"; path: string };
+  /** 这条是怎么来的：主动观察说的、语音、打字。不填 = 普通对话。 */
+  tag?: "proactive" | "voice" | "typed" | string;
+}
+
+/** 右键悬浮球弹的设置页：每个胶囊对应 laap_dive_settings 的 capabilities 一项。 */
+const CAP_ITEMS: Array<{ key: string; label: string; hint: string }> = [
+  { key: "vision", label: "视觉理解", hint: "看屏幕、看图（多模态模型）" },
+  { key: "camera", label: "摄像头", hint: "被要求时拍一张看一眼" },
+  { key: "browser", label: "浏览器托管", hint: "Playwright：打开/点击/输入/读/看" },
+  { key: "brain", label: "子智能体", hint: "派活、并行、监工" },
+  { key: "recipes", label: "任务记忆", hint: "常用任务一句话就程序化执行" },
+  { key: "image", label: "生图", hint: "Pollinations 免费图" },
+  { key: "video", label: "生视频", hint: "要有可用的视频 provider" },
+  { key: "hana", label: "Hana 会话", hint: "问 Hana 里那个完整的 aris" },
+];
+
+export const SKYDIVE_CHAT_THEME: Record<SkydiveChatState, { label: string; en: string; tint: string }> = {
+  idle: { label: "待机", en: "idle", tint: "#a8e3df" },
+  listening: { label: "听", en: "listening", tint: "#a8e3df" },
+  thinking: { label: "想", en: "thinking", tint: "#a9a4d6" },
+  speaking: { label: "说", en: "speaking", tint: "#d5b7ff" },
+};
+
+/** 想的时候轮播的字（原件 COPY.labels 的中文版）。 */
+const THINK_WORDS = ["想", "查", "析", "写"];
+
+const SEED: ChatMessage[] = [
+  { id: "seed-1", role: "you", text: "在吗？" },
+  { id: "seed-2", role: "aris", text: "在。说罢，我听着。" },
+];
+
+/** 同一公式见 useVoice.ts：RMS → 0..1。 */
+export function rmsToLevel(rms: number) {
+  return Math.max(0, Math.min(1, rms * 6));
+}
+
+/** Float32 → 16k 单声道（按窗口平均降采样）。 */
+function downsample(input: Float32Array, inRate: number, outRate = 16000): Float32Array {
+  if (inRate === outRate) return input;
+  const ratio = inRate / outRate;
+  const step = Math.max(1, Math.floor(ratio));
+  const outLen = Math.floor(input.length / ratio);
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i += 1) {
+    let sum = 0;
+    const start = Math.floor(i * ratio);
+    for (let j = 0; j < step; j += 1) sum += input[start + j] || 0;
+    out[i] = sum / step;
+  }
+  return out;
+}
+
+/** 16-bit PCM WAV（16k 单声道）—— 服务端 faster-whisper 直接吃。 */
+function encodeWav(samples: Float32Array, rate = 16000): Blob {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const dv = new DataView(buf);
+  const put = (off: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) dv.setUint8(off + i, str.charCodeAt(i));
+  };
+  put(0, "RIFF");
+  dv.setUint32(4, 36 + samples.length * 2, true);
+  put(8, "WAVE");
+  put(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, 1, true);
+  dv.setUint32(24, rate, true);
+  dv.setUint32(28, rate * 2, true);
+  dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true);
+  put(36, "data");
+  dv.setUint32(40, samples.length * 2, true);
+  let o = 44;
+  for (let i = 0; i < samples.length; i += 1, o += 2) {
+    const x = Math.max(-1, Math.min(1, samples[i]));
+    dv.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+/** 没麦克风时的确定性模拟电平（听 > 说 > 想 > 待机）。 */
+function synthLevel(t: number, state: SkydiveChatState) {
+  const [lo, hi] =
+    state === "listening" ? [0.2, 0.65] : state === "speaking" ? [0.35, 0.9] : state === "thinking" ? [0.04, 0.14] : [0.03, 0.12];
+  const wave = 0.5 + 0.5 * Math.sin(t * 0.006);
+  const syllable = 0.55 + 0.45 * Math.abs(Math.sin(t * 0.019));
+  return Math.max(0, Math.min(1, lo + (hi - lo) * wave * syllable));
+}
+
+type Target = { spin: number; vortex: number; gain: number; floor: number; rad: number; radLevel: number };
+
+const TARGETS: Record<SkydiveChatState, Target> = {
+  idle: { spin: 0.22, vortex: 0, gain: 1.0, floor: 0, rad: 0.02, radLevel: 0.14 },
+  listening: { spin: 0.45, vortex: 0, gain: 1.06, floor: 0, rad: 0.04, radLevel: 0.4 },
+  thinking: { spin: 1.5, vortex: 0.35, gain: 1.2, floor: 0.32, rad: 0.02, radLevel: 0.05 },
+  speaking: { spin: 0.7, vortex: 0.1, gain: 1.2, floor: 0.08, rad: 0.05, radLevel: 0.42 },
+};
+
+const wait = (ms: number) => new Promise<void>((res) => window.setTimeout(res, ms));
+
+/* ── 日历（历史对话）小工具 ── */
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const ymd = (y: number, m: number, d: number) => `${y}-${pad2(m)}-${pad2(d)}`;
+const SOURCE_LABEL: Record<string, string> = {
+  voice: "语音",
+  typed: "打字",
+  proactive: "主动",
+  device: "硬件",
+  vault: "旧记",
+  screen: "屏幕",
+  system: "系统",
+};
+type CalDayInfo = { count: number; preview?: string; sources?: Record<string, number> };
+type CalItem = { id: string; time?: string; role: string; text: string; source?: string };
+
+export interface SkydiveChatProps {
+  /** 试不试麦克风（默认 true；浏览器要求手势，所以是在点开球之后才请求）。 */
+  mic?: boolean;
+  /** 初始消息（不传用内置的问候）。 */
+  initialMessages?: ChatMessage[];
+  /** 发出去之后拿回复。不传则用内置的演示回复。 */
+  onSend?: (text: string) => Promise<string> | string;
+  title?: string;
+  subtitle?: string;
+  /** LAAP-dive 网关（Seeduplex 全双工，ws://127.0.0.1:8814）。传空字符串 → 走旧的 voiceUrl 一轮一问。 */
+  diveUrl?: string;
+  /** dive 控制口（设置/生图供图）。默认 http://127.0.0.1:8815 */
+  controlUrl?: string;
+  /** voiceUrl 是旧的「一轮一问」语音服务地址（WAV → Whisper → DeepSeek → TTS）。传空字符串关掉。 */
+  voiceUrl?: string;
+  /** 固定在右下角（默认 true）。 */
+  fixed?: boolean;
+  /** 一进页面就展开（默认 false）。 */
+  defaultOpen?: boolean;
+  className?: string;
+  style?: CSSProperties;
+}
+
+let msgSeq = 0;
+const nextId = (p: string) => `${p}-${Date.now()}-${msgSeq++}`;
+
+export default function SkydiveChat(props: SkydiveChatProps) {
+  const {
+    mic = true,
+    onSend,
+    title = "Aris",
+    subtitle = "LAAP-dive",
+    fixed = true,
+    defaultOpen = false,
+    className,
+    style,
+    diveUrl = "ws://127.0.0.1:8814",
+    controlUrl = "http://127.0.0.1:8815",
+    voiceUrl = "http://127.0.0.1:8813",
+  } = props;
+
+  const [open, setOpen] = useState(Boolean(defaultOpen));
+  const [state, setState] = useState<SkydiveChatState>("idle");
+  const [messages, setMessages] = useState<ChatMessage[]>(() => props.initialMessages ?? SEED);
+  const [live, setLive] = useState<{ role: "you" | "aris"; text: string } | null>(null);
+  const [value, setValue] = useState("");
+  const [micOn, setMicOn] = useState(false);
+  const [thinkingWord, setThinkingWord] = useState(0);
+  const [revealId, setRevealId] = useState<string | null>(null);
+
+  // 右键设置页（key / URL / 能力胶囊）
+  const [wsUrl, setWsUrl] = useState<string>(() => {
+    if (!diveUrl) return "";
+    try {
+      return window.localStorage.getItem("skc_dive_ws") || diveUrl;
+    } catch {
+      return diveUrl;
+    }
+  });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cfgMeta, setCfgMeta] = useState<{
+    vision?: { has_key?: boolean };
+    voice?: { has_key?: boolean; engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean } };
+    laap?: Record<string, boolean>;
+    proactive?: Record<string, unknown>;
+    models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
+  } | null>(null);
+  /** 语音引擎：auto 云端优先本地兜底 / cloud 只走云端 / local 只走本机（Qwen3-TTS） */
+  const [voiceEngine, setVoiceEngine] = useState("auto");
+  const [localBargeIn, setLocalBargeIn] = useState(false);
+  /** 推测门：半句静音就开始转写+想回答，真静够才放行（pipecat SpeculationGate） */
+  const [specOn, setSpecOn] = useState(true);
+  const [laapDraft, setLaapDraft] = useState<{ bridge: boolean; skills: boolean; prefs: boolean }>({ bridge: true, skills: true, prefs: true });
+  const [proDraft, setProDraft] = useState<{ enabled: boolean; deep: boolean; judge: boolean }>({ enabled: true, deep: false, judge: true });
+  const [capDraft, setCapDraft] = useState<Record<string, boolean>>({});
+  const [visionBase, setVisionBase] = useState("");
+  const [visionModel, setVisionModel] = useState("");
+  const [visionKey, setVisionKey] = useState("");
+  const [voiceKey, setVoiceKey] = useState("");
+  // 主脑模型（五角色路由 laap_dive_roles：留空 → 本机 qwen4 → 云端备胎）
+  const [brainBase, setBrainBase] = useState("");
+  const [brainModel, setBrainModel] = useState("");
+  const [brainKey, setBrainKey] = useState("");
+  // 安全门（laap_dive_guard）：standard / confirm_all / dry_run
+  const [guardMode, setGuardMode] = useState("standard");
+  const [calmMs, setCalmMs] = useState("300");
+  const [cfgMsg, setCfgMsg] = useState("");
+  const [cfgSaving, setCfgSaving] = useState(false);
+  // 透明窗口（pywebview 悬浮球）里 backdrop-filter 会把背后没内容的地方渲成一块白（WebView2 的透明背景
+  // 没有 backdrop 可 blur → 拖出一块白矩形）。那是「边缘割裂感」的真因。窗口模式下去掉磨砂、改用实底。
+  const [windowSurface, setWindowSurface] = useState(false);
+  useEffect(() => {
+    const detect = () => setWindowSurface(Boolean((window as unknown as { pywebview?: unknown }).pywebview));
+    detect();
+    window.addEventListener("pywebviewready", detect);
+    return () => window.removeEventListener("pywebviewready", detect);
+  }, []);
+
+  /* ── 日历小窗：哪一天聊过什么（dive 账本 + 硬件客户端对话库） ── */
+  const NOW = useMemo(() => new Date(), []);
+  const [calOpen, setCalOpen] = useState(false);
+  const [calY, setCalY] = useState(NOW.getFullYear());
+  const [calM, setCalM] = useState(NOW.getMonth() + 1);
+  const [calDays, setCalDays] = useState<Record<string, CalDayInfo>>({});
+  const [calSel, setCalSel] = useState("");
+  const [calItems, setCalItems] = useState<CalItem[]>([]);
+  const [calExpanded, setCalExpanded] = useState("");
+  const [calBusy, setCalBusy] = useState(false);
+  const [calErr, setCalErr] = useState("");
+  const todayStr = `${NOW.getFullYear()}-${pad2(NOW.getMonth() + 1)}-${pad2(NOW.getDate())}`;
+
+  const loadMonth = useCallback(
+    async (y: number, m: number) => {
+      setCalErr("");
+      try {
+        const r = await fetch(`${controlUrl}/history/month?y=${y}&m=${m}`);
+        const d = (await r.json()) as { ok?: boolean; days?: Record<string, CalDayInfo> };
+        setCalDays(d && d.ok ? d.days || {} : {});
+        if (!d || !d.ok) setCalErr("月视图没取到");
+      } catch {
+        setCalDays({});
+        setCalErr("控制口不可达（网关没在跑？）");
+      }
+    },
+    [controlUrl],
+  );
+
+  const loadDay = useCallback(
+    async (d: string) => {
+      setCalSel(d);
+      setCalExpanded("");
+      setCalBusy(true);
+      setCalErr("");
+      try {
+        const r = await fetch(`${controlUrl}/history/day?d=${d}`);
+        const j = (await r.json()) as { ok?: boolean; items?: CalItem[] };
+        setCalItems(j && j.ok ? j.items || [] : []);
+        if (!j || !j.ok) setCalErr("当天记录没取到");
+      } catch {
+        setCalItems([]);
+        setCalErr("控制口不可达（网关没在跑？）");
+      } finally {
+        setCalBusy(false);
+      }
+    },
+    [controlUrl],
+  );
+
+  const toggleCal = useCallback(() => {
+    setCalOpen((v) => {
+      const nv = !v;
+      if (nv) {
+        void loadMonth(calY, calM);
+        if (!calSel) void loadDay(todayStr);
+      }
+      return nv;
+    });
+  }, [calY, calM, calSel, loadMonth, loadDay, todayStr]);
+
+  const calPrev = useCallback(() => {
+    if (calM === 1) {
+      setCalY(calY - 1);
+      setCalM(12);
+    } else setCalM(calM - 1);
+  }, [calY, calM]);
+  const calNext = useCallback(() => {
+    if (calM === 12) {
+      setCalY(calY + 1);
+      setCalM(1);
+    } else setCalM(calM + 1);
+  }, [calY, calM]);
+
+  useEffect(() => {
+    if (calOpen) void loadMonth(calY, calM);
+  }, [calOpen, calY, calM, loadMonth]);
+
+  const calCells = useMemo(() => {
+    const first = new Date(calY, calM - 1, 1).getDay(); // 0=周日
+    const lead = (first + 6) % 7; // 周一开头
+    const n = new Date(calY, calM, 0).getDate();
+    const out: Array<{ d: number | null; ds: string }> = [];
+    for (let i = 0; i < lead; i += 1) out.push({ d: null, ds: "" });
+    for (let d = 1; d <= n; d += 1) out.push({ d, ds: ymd(calY, calM, d) });
+    while (out.length % 7 !== 0) out.push({ d: null, ds: "" });
+    return out;
+  }, [calY, calM]);
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const orbRef = useRef<DottedOrb | null>(null);
+
+  // 连续值：只走 ref + CSS 变量，不进 state
+  const levelRef = useRef(0);
+  const stateRef = useRef<SkydiveChatState>("idle");
+  const micOnRef = useRef(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceUrlRef = useRef(voiceUrl);
+  voiceUrlRef.current = voiceUrl;
+  const timers = useRef<number[]>([]);
+
+  // 桌面窗口（pywebview）：拖动 + 展开/收起时改窗口大小。浏览器里 window.pywebview 不存在，这里全部空转。
+  type PwApi = { drag_move?: (dx: number, dy: number) => void; drag_end?: () => void; set_panel?: (open: boolean) => void; quit?: () => void };
+  const pwApi = () => (window as unknown as { pywebview?: { api?: PwApi } }).pywebview?.api;
+  const dragRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  const dragSuppressClick = useRef(false);
+
+  useEffect(() => {
+    try {
+      pwApi()?.set_panel?.(open);
+    } catch {
+      /* not in pywebview */
+    }
+  }, [open]);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+  useEffect(() => {
+    micOnRef.current = micOn;
+  }, [micOn]);
+
+  /* ───────────────── 球：一个 rAF 驱动球 + 电平 ───────────────── */
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const root = rootRef.current;
+    if (!canvas || !root) return;
+    const orb = createDottedOrb(canvas);
+    orbRef.current = orb;
+    orb.P.alpha = 1;
+    orb.P.k = 1;
+
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let raf = 0;
+    let last = performance.now();
+    let t = 0;
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+      last = now;
+      t += dt;
+      const st = stateRef.current;
+      const P = orb.P;
+      orb.setTint(SKYDIVE_CHAT_THEME[st].tint);
+
+      const raw = micOnRef.current ? Math.max(levelRef.current, synthLevel(t, st) * 0.25) : synthLevel(t, st);
+      P.level += (raw - P.level) * Math.min(1, dt * 12);
+
+      const ease = (cur: number, tgt: number) => cur + (tgt - cur) * Math.min(1, dt * 5);
+      const tg = TARGETS[st];
+      P.k = ease(P.k, 1);
+      P.alpha = ease(P.alpha, 1);
+      P.spin = ease(P.spin, tg.spin);
+      P.vortex = ease(P.vortex, tg.vortex);
+      P.gain = ease(P.gain, tg.gain);
+      P.floor = ease(P.floor, tg.floor);
+      P.rad = ease(P.rad, tg.rad + tg.radLevel * P.level);
+      P.sweep = st === "thinking" ? 0.5 + 0.45 * Math.sin(t * 3.0) : ease(P.sweep, 0);
+
+      if (reduced?.matches) {
+        // 降级：只画一帧稳态，不跑 rAF 动画（电平仍写进 CSS 变量供仪表用）
+        orb.draw(0.016);
+      } else {
+        orb.draw(dt);
+      }
+      root.style.setProperty("--skc-level", P.level.toFixed(3));
+      if (!reduced?.matches) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      orb.destroy();
+      orbRef.current = null;
+    };
+  }, []);
+
+  /* ───────────────── 麦克风 + 语音回路（全双工 / 一轮一问） ───────────────── */
+  useEffect(() => {
+    if (!open || !mic) return;
+    let dead = false;
+    let stream: MediaStream | null = null;
+    let raf = 0;
+    let ac: AudioContext | null = null; // 路 B（一轮一问）的采集上下文；路 A 的上下文在 kills 里关
+    const kills: Array<() => void> = [];
+
+    (async () => {
+      try {
+        if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) throw new Error("mic-unavailable");
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true },
+        });
+        if (dead) {
+          stream.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
+        const Ctor =
+          window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!Ctor) throw new Error("no-audiocontext");
+
+        /* ══════════ 路 A：LAAP-dive 网关（Seeduplex 全双工） ══════════ */
+        if (wsUrl) {
+          const ac = new Ctor({ sampleRate: 16000 });
+          const an = ac.createAnalyser();
+          an.fftSize = 1024;
+          const srcNode = ac.createMediaStreamSource(stream);
+          srcNode.connect(an);
+          const zero = ac.createGain();
+          zero.gain.value = 0;
+          an.connect(zero);
+          zero.connect(ac.destination);
+          const buf = new Float32Array(an.fftSize);
+
+          // 播放上下文：24k 专属。优先 AudioWorklet（音频线程 FIFO + 80ms 预缓冲），
+          // 拿不到 worklet 才回落到老的 AudioBuffer 排队。
+          const playCtx = new Ctor({ sampleRate: 24000 });
+          let player: Awaited<ReturnType<typeof createDivePlayer>> | null = null;
+          let head = 0;
+          const playing = new Set<AudioBufferSourceNode>();
+          const pushPcm = (ab: ArrayBuffer) => {
+            const i16 = new Int16Array(ab);
+            if (!i16.length) return;
+            const f32 = new Float32Array(i16.length);
+            for (let i = 0; i < i16.length; i += 1) f32[i] = i16[i] / 32768;
+            if (player) {
+              player.push(f32);
+              return;
+            }
+            const abf = playCtx.createBuffer(1, f32.length, 24000);
+            abf.getChannelData(0).set(f32);
+            const node = playCtx.createBufferSource();
+            node.buffer = abf;
+            node.connect(playCtx.destination);
+            const now = playCtx.currentTime;
+            if (head < now + 0.02) head = now + 0.04;
+            node.start(head);
+            head += abf.duration;
+            playing.add(node);
+            node.onended = () => {
+              playing.delete(node);
+            };
+            if (playCtx.state === "suspended") void playCtx.resume().catch(() => undefined);
+          };
+          const flushPlayback = () => {
+            if (player) {
+              player.flush();
+              return;
+            }
+            playing.forEach((n) => {
+              try {
+                n.stop();
+              } catch {
+                /* already stopped */
+              }
+            });
+            playing.clear();
+            head = 0;
+          };
+
+          let ws: WebSocket | null = null;
+          let retry = 0;
+          let retryTimer = 0;
+
+          const onMessage = (ev: MessageEvent) => {
+            if (typeof ev.data !== "string") {
+              pushPcm(ev.data as ArrayBuffer);
+              return;
+            }
+            let m: { type?: string; [k: string]: unknown };
+            try {
+              m = JSON.parse(ev.data) as { type?: string; [k: string]: unknown };
+            } catch {
+              return;
+            }
+            if (m.type === "ready") {
+              setState("listening");
+            } else if (m.type === "state") {
+              const s = String(m.state || "") as SkydiveChatState;
+              if (s === "listening" || s === "thinking" || s === "speaking") setState(s);
+            } else if (m.type === "canceled" || m.type === "flush") {
+              flushPlayback(); // 被打断：还没播完的旧音频直接丢
+            } else if (m.type === "transcript") {
+              const t = String(m.text || "");
+              if (m.final) {
+                if (t) setMessages((prev) => [...prev, { id: nextId("you"), role: "you", text: t }]);
+                setLive(null);
+              } else if (t) {
+                setLive({ role: "you", text: t });
+              }
+            } else if (m.type === "reply") {
+              const d = String(m.delta || "");
+              if (!d) return;
+              setLive((cur) => (cur && cur.role === "aris" ? { role: "aris", text: cur.text + d } : { role: "aris", text: d }));
+            } else if (m.type === "reply_done") {
+              const t = String(m.text || "").trim();
+              setLive(null);
+              if (t) {
+                const rid = nextId("aris");
+                setMessages((prev) => [...prev, { id: rid, role: "aris", text: t }]);
+                setRevealId(rid);
+              }
+            } else if (m.type === "tool") {
+              const names = Array.isArray(m.names) ? (m.names as string[]) : [];
+              if (names.length) setLive({ role: "aris", text: `用 ${names.join(" + ")} 办着呢…` });
+            } else if (m.type === "task") {
+              // 慢脑（后台子进程）的任务事件：接过去了 / 做完了 / 没做成
+              const st = String(m.status || "");
+              const g = String(m.goal || "");
+              const sm = String(m.summary || "");
+              const tid = nextId("note");
+              if (st === "queued" || st === "running") {
+                setMessages((prev) => [...prev, { id: tid, role: "aris", text: `慢脑接过去了：${g}` }]);
+              } else if (st === "done") {
+                setMessages((prev) => [...prev, { id: tid, role: "aris", text: `慢脑做完了：${sm || g}` }]);
+              } else if (st === "failed" || st === "timeout") {
+                setMessages((prev) => [...prev, { id: tid, role: "aris", text: `慢脑没做成：${sm || g}` }]);
+              }
+            } else if (m.type === "proactive") {
+              // 主动观察开口：没有 lorry 说话，我自己决定说了一句
+              const t = String(m.text || "").trim();
+              if (t) {
+                const pid = nextId("note");
+                setMessages((prev) => [...prev, { id: pid, role: "aris", text: t, tag: "proactive" }]);
+                setRevealId(pid);
+                const back = window.setTimeout(() => setState(micOnRef.current ? "listening" : "idle"), Array.from(t).length * 18 + 900);
+                timers.current.push(back);
+              }
+            } else if (m.type === "image" || m.type === "video") {
+              const path = String(m.path || "");
+              if (path) {
+                const kind = m.type === "video" ? "video" : "image";
+                setMessages((prev) => [...prev, { id: nextId(kind), role: "aris", text: kind === "video" ? "视频做好了，你看看。" : "图做好了。", media: { kind, path } }]);
+              }
+            } else if (m.type === "error") {
+              console.warn("[laap-dive]", m.message);
+            }
+          };
+
+          const connect = () => {
+            if (dead) return;
+            const sock = new WebSocket(wsUrl);
+            sock.binaryType = "arraybuffer";
+            sock.onmessage = onMessage;
+            sock.onopen = () => {
+              retry = 0;
+            };
+            sock.onclose = () => {
+              if (dead || ws !== sock) return;
+              ws = null;
+              setState("idle");
+              flushPlayback();
+              retry += 1;
+              retryTimer = window.setTimeout(connect, Math.min(4000, 400 * retry));
+            };
+            ws = sock;
+          };
+
+          // 采集：AudioWorklet（音频线程攒 20ms/320 样本直接推出来）——主线程只负责转发。
+          let capNode: Awaited<ReturnType<typeof createDiveCapture>> | null = null;
+          void (async () => {
+            try {
+              player = await createDivePlayer(playCtx);
+            } catch {
+              player = null;
+            }
+            if (player) rootRef.current?.setAttribute("data-skc-player", "worklet");
+            if (dead) return;
+            try {
+              const cap = await createDiveCapture(ac, (pcm) => {
+                if (!dead && ws && ws.readyState === WebSocket.OPEN) ws.send(pcm);
+              });
+              if (cap) {
+                srcNode.connect(cap.node);
+                cap.node.connect(zero);
+                capNode = cap;
+                rootRef.current?.setAttribute("data-skc-capture", "worklet");
+                return;
+              }
+            } catch {
+              /* 回落 ScriptProcessor */
+            }
+            // 兜底：ScriptProcessor 采集 + 20ms 定时补发（老办法）
+            const proc = ac.createScriptProcessor(1024, 1, 1);
+            let pending = new Int16Array(0);
+            proc.onaudioprocess = (ev) => {
+              if (dead) return;
+              const f = ev.inputBuffer.getChannelData(0);
+              const merged = new Int16Array(pending.length + f.length);
+              merged.set(pending, 0);
+              for (let i = 0; i < f.length; i += 1) {
+                const x = Math.max(-1, Math.min(1, f[i]));
+                merged[pending.length + i] = x < 0 ? x * 0x8000 : x * 0x7fff;
+              }
+              pending = merged;
+            };
+            srcNode.connect(proc);
+            proc.connect(zero);
+            const pacer = window.setInterval(() => {
+              if (!ws || ws.readyState !== WebSocket.OPEN) return;
+              while (pending.length >= 320) {
+                const out = pending.slice(0, 320);
+                pending = pending.slice(320);
+                ws.send(out.buffer);
+              }
+            }, 20);
+            kills.push(() => {
+              window.clearInterval(pacer);
+              proc.onaudioprocess = null;
+            });
+          })();
+
+          connect();
+
+          setMicOn(true);
+          setState("listening");
+
+          const loop = () => {
+            if (dead) return;
+            an.getFloatTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i += 1) sum += buf[i] * buf[i];
+            levelRef.current = rmsToLevel(Math.sqrt(sum / buf.length));
+            raf = requestAnimationFrame(loop);
+          };
+          raf = requestAnimationFrame(loop);
+
+          kills.push(() => {
+            window.clearTimeout(retryTimer);
+            capNode?.stop();
+            capNode = null;
+            try {
+              ws?.close();
+            } catch {
+              /* ignore */
+            }
+            ws = null;
+            flushPlayback();
+            void ac.close().catch(() => undefined);
+            void playCtx.close().catch(() => undefined);
+          });
+          return;
+        }
+
+        /* ══════════ 路 B：旧的一轮一问（WAV → /turn → TTS） ══════════ */
+        ac = new Ctor();
+        const an = ac.createAnalyser();
+        an.fftSize = 1024;
+        const srcNode = ac.createMediaStreamSource(stream);
+        srcNode.connect(an); // 不接 destination：只听不回放（电平用）
+        const buf = new Float32Array(an.fftSize);
+
+        /* ── 语音回路：ScriptProcessor 收原始样本 → 能量 VAD → POST /turn ──
+         * 录的时候把样本堆进 chunks；安静 0.8s 或满 30s 就收尾。
+         * 播报期间若电平很大（你在说话）就打断播放 → barge-in。*/
+        const proc = ac.createScriptProcessor(2048, 1, 1);
+        const silent = ac.createGain();
+        silent.gain.value = 0;
+        srcNode.connect(proc);
+        proc.connect(silent);
+        silent.connect(ac.destination); // Chrome 要接到 destination 才会回调，gain 0 不出声
+        let chunks: Float32Array[] = [];
+        let recording = false;
+        let loud = 0;
+        let quiet = 0;
+        let harsh = 0;
+        let recStart = 0;
+        const sampleRate = ac.sampleRate;
+        const voiceOn = () => Boolean(voiceUrlRef.current);
+        proc.onaudioprocess = (ev) => {
+          if (recording) chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        };
+
+        setMicOn(true);
+        if (stateRef.current === "idle") setState("listening"); // 麦开了就是「听」
+        const loop = () => {
+          if (dead) return;
+          an.getFloatTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i += 1) sum += buf[i] * buf[i];
+          const lvl = rmsToLevel(Math.sqrt(sum / buf.length));
+          levelRef.current = lvl;
+
+          const au = audioRef.current;
+          if (au && !au.paused && lvl > 0.45) {
+            harsh += 1;
+            if (harsh > 5) {
+              au.pause();
+              audioRef.current = null;
+              harsh = 0;
+              setState("listening");
+            }
+          } else {
+            harsh = 0;
+          }
+
+          if (voiceOn() && stateRef.current === "listening" && !audioRef.current) {
+            if (!recording) {
+              if (lvl > 0.1) {
+                loud += 1;
+                if (loud >= 4) {
+                  recording = true;
+                  chunks = [];
+                  quiet = 0;
+                  loud = 0;
+                  recStart = performance.now();
+                }
+              } else {
+                loud = 0;
+              }
+            } else {
+              // 静音 0.8s 就收尾；最长 10s（实测 30s 的长录音会把 whisper 内存吃爆，服务端直接挂）
+              if (lvl < 0.05) quiet += 1;
+              else quiet = 0;
+              if (quiet > 50 || performance.now() - recStart > 10000) {
+                recording = false;
+                void sendVoice();
+              }
+            }
+          }
+          raf = requestAnimationFrame(loop);
+        };
+
+        const sendVoice = async () => {
+          const total = chunks.reduce((n, c) => n + c.length, 0);
+          const parts = chunks;
+          chunks = [];
+          if (total < sampleRate * 0.3) {
+            setState("listening");
+            return;
+          }
+          const merged = new Float32Array(total);
+          let off = 0;
+          for (const c of parts) {
+            merged.set(c, off);
+            off += c.length;
+          }
+          const wav = encodeWav(downsample(merged, sampleRate), 16000);
+          setState("thinking");
+          try {
+            const res = await fetch(voiceUrlRef.current + "/turn", {
+              method: "POST",
+              body: wav,
+              headers: { "Content-Type": "audio/wav" },
+            }).then((r) => r.json());
+            if (dead) return;
+            if (!res?.ok) {
+              setState("listening");
+              return;
+            }
+            const uid = nextId("you");
+            const rid = nextId("aris");
+            setMessages((prev) => [
+              ...prev,
+              { id: uid, role: "you", text: String(res.user || "") },
+              { id: rid, role: "aris", text: String(res.reply || "") },
+            ]);
+            setRevealId(rid);
+            setState("speaking");
+            const audio = new Audio(voiceUrlRef.current + res.audio);
+            audioRef.current = audio;
+            audio.onended = () => {
+              if (audioRef.current === audio) audioRef.current = null;
+              if (!dead) setState((s) => (s === "speaking" ? "listening" : s));
+            };
+            void audio.play().catch(() => undefined);
+          } catch {
+            if (!dead) setState("listening");
+          }
+        };
+
+        raf = requestAnimationFrame(loop);
+      } catch {
+        if (!dead) setMicOn(false); // 拒授权 / 无设备：回落模拟电平
+      }
+    })();
+
+    return () => {
+      dead = true;
+      cancelAnimationFrame(raf);
+      for (const k of kills) {
+        try {
+          k();
+        } catch {
+          /* ignore */
+        }
+      }
+      audioRef.current?.pause();
+      audioRef.current = null;
+      void ac?.close().catch(() => undefined);
+      stream?.getTracks().forEach((tr) => tr.stop());
+      setMicOn(false);
+      setLive(null);
+      levelRef.current = 0;
+    };
+  }, [open, mic, wsUrl]);
+
+  /* ───────────────── 想的时候轮播字 ───────────────── */
+  useEffect(() => {
+    if (state !== "thinking") return;
+    const id = window.setInterval(() => setThinkingWord((i) => (i + 1) % THINK_WORDS.length), 900);
+    return () => window.clearInterval(id);
+  }, [state]);
+
+  /* ───────────────── 打开 / 收起 ───────────────── */
+  const toggle = useCallback(() => {
+    setOpen((v) => {
+      const next = !v;
+      if (next) window.setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 60);
+      return next;
+    });
+  }, []);
+
+  // 收起时把「听」态收回到待机
+  useEffect(() => {
+    if (!open && state === "listening") setState("idle");
+  }, [open, state]);
+
+  /* ───────────────── 消息流自动滚到底 ───────────────── */
+  useEffect(() => {
+    const el = streamRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages, state, revealId, live]);
+
+  /* ───────────────── 发送（打字） ───────────────── */
+  const defaultReply = async (text: string) => {
+    // 文字走控制口的文字脑（同一个人，带工具；不是模型只有语音那边有）。控制口不可达才回一句兼容话。
+    try {
+      const r = await fetch(controlUrl + "/say", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      const d = (await r.json()) as { ok?: boolean; reply?: string; error?: string };
+      if (d && d.reply) return d.reply;
+      return d && d.error ? `没答上来：${d.error}` : "我这会儿没接上。再说一次试试？";
+    } catch {
+      return diveUrl ? "控制口没开（文字脑起不来）——语音通道还在，直接说话我听着。" : `我听见了：${text}。`;
+    }
+  };
+
+  const send = useCallback(
+    async (raw: string) => {
+      const text = raw.trim();
+      if (!text) return;
+      setValue("");
+      const uid = nextId("you");
+      setMessages((prev) => [...prev, { id: uid, role: "you", text }]);
+      setState("thinking");
+      try {
+        const reply = await Promise.resolve((onSend ?? defaultReply)(text));
+        const body = (reply || "……").trim() || "……";
+        const rid = nextId("aris");
+        setMessages((prev) => [...prev, { id: rid, role: "aris", text: body }]);
+        setRevealId(rid);
+        setState("speaking");
+        // 逐字浮现的总时长 + 收尾；到点回到「听」（麦开着）或待机
+        const ms = Array.from(body).length * 18 + 700;
+        const id = window.setTimeout(() => {
+          setState(micOnRef.current ? "listening" : "idle");
+        }, ms);
+        timers.current.push(id);
+      } catch {
+        const eid = nextId("aris");
+        setMessages((prev) => [...prev, { id: eid, role: "aris", text: "我这会儿没接上。再说一次试试？" }]);
+        setRevealId(eid);
+        setState(micOnRef.current ? "listening" : "idle");
+      }
+    },
+    [onSend],
+  );
+
+  useEffect(
+    () => () => {
+      timers.current.forEach((id) => window.clearTimeout(id));
+    },
+    [],
+  );
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void send(value);
+  };
+
+  /* ───────────────── 右键设置页 ───────────────── */
+  const openSettings = useCallback(async () => {
+    setSettingsOpen(true);
+    setCfgMsg("");
+    try {
+      const r = await fetch(controlUrl + "/config");
+      const d = (await r.json()) as {
+        capabilities?: Record<string, boolean>;
+        vision?: { base?: string; model?: string; has_key?: boolean };
+        voice?: { has_key?: boolean; engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean } };
+        laap?: Record<string, boolean>;
+        proactive?: Record<string, unknown>;
+        models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
+        guard?: { mode?: string; calm_ms?: number };
+      };
+      setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive, models: d.models });
+      setBrainBase(d.models?.brain?.base || "");
+      setBrainModel(d.models?.brain?.model || "");
+      setBrainKey("");
+      setGuardMode(String(d.guard?.mode || "standard"));
+      setCalmMs(String(d.guard?.calm_ms ?? 300));
+      setCapDraft({ ...(d.capabilities || {}) });
+      setVoiceEngine(String(d.voice?.engine || "auto"));
+      setLocalBargeIn(Boolean(d.voice?.local_barge_in));
+      setSpecOn(d.voice?.speculation !== false);
+      setLaapDraft({ bridge: d.laap?.bridge !== false, skills: d.laap?.skills !== false, prefs: d.laap?.prefs !== false });
+      setProDraft({ enabled: d.proactive?.enabled !== false, deep: Boolean(d.proactive?.deep), judge: d.proactive?.judge !== false });
+      setVisionBase(d.vision?.base || "");
+      setVisionModel(d.vision?.model || "");
+      setVisionKey("");
+      setVoiceKey("");
+    } catch {
+      setCfgMsg("控制口不可达（网关没在跑？）");
+    }
+  }, [controlUrl]);
+
+  const saveSettings = useCallback(async () => {
+    setCfgSaving(true);
+    setCfgMsg("");
+    const patch: Record<string, unknown> = {
+      capabilities: capDraft,
+      vision: { base: visionBase.trim(), model: visionModel.trim() },
+      voice: { engine: voiceEngine, local_barge_in: localBargeIn, speculation: specOn },
+      laap: { ...laapDraft },
+      proactive: { ...proDraft },
+      models: { brain: { base: brainBase.trim(), model: brainModel.trim() } },
+      guard: { mode: guardMode, calm_ms: Math.max(0, Math.min(3000, Number(calmMs) || 0)) },
+    };
+    if (brainKey.trim()) (patch.models as Record<string, Record<string, string>>).brain.api_key = brainKey.trim();
+    if (visionKey.trim()) (patch.vision as Record<string, string>).api_key = visionKey.trim();
+    if (voiceKey.trim()) (patch.voice as Record<string, unknown>).api_key = voiceKey.trim();
+    if (wsUrl.trim() && wsUrl.trim() !== diveUrl) patch.gateway = { ws_url: wsUrl.trim() };
+    try {
+      const r = await fetch(controlUrl + "/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const d = (await r.json()) as { ok?: boolean; error?: string; capabilities?: Record<string, boolean>; vision?: { has_key?: boolean }; voice?: { has_key?: boolean; engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean } }; laap?: Record<string, boolean>; proactive?: Record<string, unknown> };
+      if (!d.ok) throw new Error(d.error || "保存失败");
+      setCapDraft({ ...(d.capabilities || capDraft) });
+      setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive });
+      setVisionKey("");
+      setVoiceKey("");
+      setBrainKey("");
+      try {
+        if (diveUrl) window.localStorage.setItem("skc_dive_ws", wsUrl.trim());
+      } catch {
+        /* ignore */
+      }
+      setCfgMsg("已保存，下一轮对话生效");
+    } catch (e) {
+      setCfgMsg("没保存上：" + (e instanceof Error ? e.message : "控制口不可达"));
+    } finally {
+      setCfgSaving(false);
+    }
+  }, [brainBase, brainKey, brainModel, calmMs, capDraft, controlUrl, diveUrl, guardMode, laapDraft, localBargeIn, proDraft, specOn, visionBase, visionKey, visionModel, voiceEngine, voiceKey, wsUrl]);
+
+  /* ───────────────── 渲染 ───────────────── */
+  const theme = SKYDIVE_CHAT_THEME[state];
+  const renderText = (m: ChatMessage) => {
+    if (m.role !== "aris" || m.id !== revealId) return m.text;
+    return Array.from(m.text).map((ch, i) => (
+      <span key={i} className="skc-w" style={{ animationDelay: `${i * 18}ms` }}>
+        {ch === " " ? "\u00a0" : ch}
+      </span>
+    ));
+  };
+
+  const lastRole = live ? live.role : messages.length ? messages[messages.length - 1].role : null;
+  const stateLabel = useMemo(() => theme.label, [theme.label]);
+
+  return (
+    <div
+      ref={rootRef}
+      className={`skc-root${fixed ? " skc-fixed" : ""}${className ? ` ${className}` : ""}`}
+      data-state={state}
+      data-open={open ? "" : undefined}
+      data-skc-mic={micOn ? "mic" : "sim"}
+      data-skc-mode={wsUrl ? "dive" : "turn"}
+      data-skc-surface={windowSurface ? "window" : undefined}
+      data-skc-calopen={calOpen ? "" : undefined}
+      style={style}
+    >
+      {open && (
+        <section className="skc-panel" role="dialog" aria-label="和 Aris 对话">
+          <header className="skc-head">
+            <div className="skc-who">
+              <img className="skc-brand" src="./laap-icon.png" alt="" aria-hidden="true" draggable={false} />
+              <span className="skc-title">{title}</span>
+              <span className="skc-sub">{subtitle}</span>
+            </div>
+            <span className="skc-head-tools">
+              <button
+                type="button"
+                className="skc-head-btn"
+                data-skc-cal-btn=""
+                aria-pressed={calOpen}
+                aria-label={calOpen ? "回到对话" : "历史对话日历"}
+                title={calOpen ? "回到对话" : "历史对话（按天翻）"}
+                onClick={toggleCal}
+              >
+                {calOpen ? (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M15 5l-7 7 7 7" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="3.5" y="5" width="17" height="15.5" rx="2.5" />
+                    <path d="M3.5 10h17" />
+                    <path d="M8 3.2v3.4M16 3.2v3.4" />
+                    <circle cx="8.4" cy="14.2" r="0.9" fill="currentColor" stroke="none" />
+                    <circle cx="12" cy="14.2" r="0.9" fill="currentColor" stroke="none" />
+                    <circle cx="15.6" cy="14.2" r="0.9" fill="currentColor" stroke="none" />
+                  </svg>
+                )}
+              </button>
+              <span className="skc-state" aria-live="polite">
+                <i aria-hidden="true" />
+                {stateLabel}
+              </span>
+            </span>
+          </header>
+
+          {calOpen ? (
+            <div className="skc-cal" data-skc-cal="">
+              <header className="skc-cal-head">
+                <button type="button" className="skc-cal-nav" onClick={calPrev} aria-label="上个月">
+                  ‹
+                </button>
+                <span className="skc-cal-title">
+                  {calY} 年 {calM} 月
+                </span>
+                <button type="button" className="skc-cal-nav" onClick={calNext} aria-label="下个月">
+                  ›
+                </button>
+                <button
+                  type="button"
+                  className="skc-cal-today"
+                  onClick={() => {
+                    setCalY(NOW.getFullYear());
+                    setCalM(NOW.getMonth() + 1);
+                    void loadDay(todayStr);
+                  }}
+                >
+                  今天
+                </button>
+              </header>
+              <div className="skc-cal-week" aria-hidden="true">
+                {["一", "二", "三", "四", "五", "六", "日"].map((w) => (
+                  <span key={w}>{w}</span>
+                ))}
+              </div>
+              <div className="skc-cal-grid" role="grid" aria-label="日期">
+                {calCells.map((c, i) => {
+                  if (!c.d) return <span key={`b${i}`} className="skc-cal-cell" data-blank="" />;
+                  const info = calDays[c.ds];
+                  const has = !!info && info.count > 0;
+                  return (
+                    <button
+                      type="button"
+                      key={c.ds}
+                      className="skc-cal-cell"
+                      data-has={has ? "" : undefined}
+                      data-today={c.ds === todayStr ? "" : undefined}
+                      data-sel={c.ds === calSel ? "" : undefined}
+                      onClick={() => void loadDay(c.ds)}
+                      title={has ? `${info?.count} 条 · ${info?.preview || ""}` : "没有记录"}
+                      aria-label={`${c.ds}${has ? `，${info?.count} 条对话` : ""}`}
+                    >
+                      <span>{c.d}</span>
+                      {has && <i aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="skc-cal-sub">
+                <span>
+                  {calSel || "选一天"} · {calBusy ? "加载中…" : `${calItems.length} 条`}
+                </span>
+                {calErr && <span className="skc-cal-err">{calErr}</span>}
+              </div>
+              <div className="skc-cal-list" data-skc-cal-list="">
+                {!calBusy && calItems.length === 0 && (
+                  <p className="skc-cal-empty">{calSel ? "这天没有留下对话。" : "点一个有圆点的日子，看那天的对话。"}</p>
+                )}
+                {calItems.map((it) => (
+                  <button
+                    type="button"
+                    key={it.id}
+                    className="skc-cal-item"
+                    data-role={it.role === "user" ? "you" : "aris"}
+                    data-open={calExpanded === it.id ? "" : undefined}
+                    onClick={() => setCalExpanded((cur) => (cur === it.id ? "" : it.id))}
+                  >
+                    <span className="skc-cal-meta">
+                      <em>{it.time || ""}</em>
+                      <b>{SOURCE_LABEL[it.source || ""] || it.source || ""}</b>
+                      <i>{it.role === "user" ? "lorry" : "Aris"}</i>
+                    </span>
+                    <span className="skc-cal-text">{it.text}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="skc-stream" ref={streamRef} aria-live="polite">
+              {messages.map((m) => (
+                <div key={m.id} className="skc-msg" data-role={m.role} data-last={m.id === messages[messages.length - 1].id ? "" : undefined}>
+                  <span className="skc-bubble">{renderText(m)}</span>
+                  {m.tag === "proactive" && <span className="skc-tagchip">主动</span>}
+                  {m.media && (
+                    <span className="skc-media" data-kind={m.media.kind}>
+                      {m.media.kind === "video" ? (
+                        <video src={`${controlUrl}/media?path=${encodeURIComponent(m.media.path)}`} controls playsInline />
+                      ) : (
+                        <img src={`${controlUrl}/media?path=${encodeURIComponent(m.media.path)}`} alt="生成的图" />
+                      )}
+                    </span>
+                  )}
+                </div>
+              ))}
+              {live && (
+                <div className="skc-msg skc-msg-live" data-role={live.role} data-live="">
+                  <span className="skc-bubble">{live.text}</span>
+                </div>
+              )}
+              {state === "thinking" && (
+                <div className="skc-msg skc-msg-think" data-role="aris">
+                  <span className="skc-bubble skc-think">
+                    <i />
+                    <i />
+                    <i />
+                    <em>{THINK_WORDS[thinkingWord]}</em>
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <form className="skc-form" onSubmit={onSubmit} autoComplete="off">
+            <input
+              ref={inputRef}
+              className="skc-field"
+              type="text"
+              value={value}
+              maxLength={400}
+              placeholder="说点什么…"
+              aria-label="输入消息"
+              spellCheck={false}
+              onChange={(e) => setValue(e.target.value)}
+            />
+            <button className="skc-send" type="submit" disabled={!value.trim()} aria-label="发送">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 19V5" />
+                <path d="M5.5 11.5L12 5l6.5 6.5" />
+              </svg>
+            </button>
+          </form>
+
+          <footer className="skc-foot">
+            <span className="skc-mic" data-on={micOn ? "" : undefined}>
+              <span className="skc-bars" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+              </span>
+              {micOn ? (wsUrl ? "全双工 · 直接说话，随时能打断" : "麦克风已开 · 我能听见你的声音") : "麦克风没开（画面用电平模拟）"}
+            </span>
+          </footer>
+        </section>
+      )}
+
+      {settingsOpen && (
+        <section className="skc-settings" role="dialog" aria-label="LAAP-dive 设置" data-skc-settings="">
+          <header className="skc-set-head">
+            <span className="skc-set-title">LAAP-dive 设置</span>
+            <button type="button" className="skc-set-x" onClick={() => setSettingsOpen(false)} aria-label="关闭设置">
+              ×
+            </button>
+          </header>
+          <img className="skc-set-logo" src="./laap-logo-card.png" alt="LAAP" draggable={false} />
+          <div className="skc-set-body">
+            <label className="skc-set-row">
+              <span>网关地址</span>
+              <input
+                className="skc-set-in"
+                data-set="ws"
+                value={wsUrl}
+                onChange={(e) => setWsUrl(e.target.value)}
+                spellCheck={false}
+              />
+            </label>
+            <div className="skc-set-sub">能力开关</div>
+            <div className="skc-caps" role="group" aria-label="能力开关">
+              {CAP_ITEMS.map((c) => {
+                const on = capDraft[c.key] !== false;
+                return (
+                  <button
+                    key={c.key}
+                    type="button"
+                    role="switch"
+                    aria-checked={on}
+                    className="skc-cap"
+                    data-cap={c.key}
+                    data-on={on ? "" : undefined}
+                    title={c.hint}
+                    onClick={() => setCapDraft((p) => ({ ...p, [c.key]: !(p[c.key] !== false) }))}
+                  >
+                    <i aria-hidden="true" />
+                    <span>{c.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="skc-set-sub">语音引擎</div>
+            <div className="skc-seg" role="radiogroup" aria-label="语音引擎" data-seg="voice-engine">
+              {[
+                { k: "auto", label: "自动", hint: "云端 Seeduplex 优先，连不上自动转本机语音" },
+                { k: "cloud", label: "云端", hint: "只用 Seeduplex 全双工（靠外网 + 额度）" },
+                { k: "local", label: "本地", hint: "只用本机语音（faster-whisper + Qwen3-TTS，:8762），不花云端额度" },
+              ].map((o) => (
+                <button
+                  key={o.k}
+                  type="button"
+                  role="radio"
+                  aria-checked={voiceEngine === o.k}
+                  className="skc-segbtn"
+                  data-eng={o.k}
+                  data-on={voiceEngine === o.k ? "" : undefined}
+                  title={o.hint}
+                  onClick={() => setVoiceEngine(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <div className="skc-set-hint" data-local-voice={cfgMeta?.voice?.local?.ok ? "ok" : "off"}>
+              {cfgMeta?.voice?.local?.ok
+                ? `本机语音在线（ASR${cfgMeta.voice.local.asr_loaded ? "✓" : "✗"} · TTS${cfgMeta.voice.local.tts_loaded ? "✓" : "✗"}）`
+                : "本机语音服务不在（127.0.0.1:8762）—— 本地兑底用不了"}
+            </div>
+            <div className="skc-caps" role="group" aria-label="本地语音打断">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={localBargeIn}
+                className="skc-cap"
+                data-sw="local-barge-in"
+                data-on={localBargeIn ? "" : undefined}
+                title="本地语音时你开口就能打断我。没回声消除，开扬声器会自打断——建议戴耳机再开"
+                onClick={() => setLocalBargeIn((v) => !v)}
+              >
+                <i aria-hidden="true" />
+                <span>本地语音可打断（戴耳机）</span>
+              </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={specOn}
+                className="skc-cap"
+                data-sw="voice-speculation"
+                data-on={specOn ? "" : undefined}
+                title="推测门：半句静音时就把转写+回答先算着，真说完了才放；你又开口了就扔掉"
+                onClick={() => setSpecOn((v) => !v)}
+              >
+                <i aria-hidden="true" />
+                <span>推测门（先说半句就开算）</span>
+              </button>
+            </div>
+            <div className="skc-set-sub">主动观察</div>
+            <div className="skc-caps" role="group" aria-label="主动观察开关">
+              {([
+                { k: "enabled", label: "主动观察", hint: "看着屏幕，该说话时说一句" },
+                { k: "deep", label: "语义看屏", hint: "用多模态看一眼屏幕语义（慢一点、有成本）" },
+                { k: "judge", label: "该不该说判官", hint: "规则想说时先问一句「这场合合适吗」" },
+              ] as const).map((c) => {
+                const on = proDraft[c.k];
+                return (
+                  <button
+                    key={c.k}
+                    type="button"
+                    role="switch"
+                    aria-checked={on}
+                    className="skc-cap"
+                    data-sw={`proactive-${c.k}`}
+                    data-on={on ? "" : undefined}
+                    title={c.hint}
+                    onClick={() => setProDraft((p) => ({ ...p, [c.k]: !p[c.k] }))}
+                  >
+                    <i aria-hidden="true" />
+                    <span>{c.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="skc-set-sub">LAAP 打通</div>
+            <div className="skc-caps" role="group" aria-label="LAAP 打通开关">
+              {([
+                { k: "bridge", label: "LAAP 工具桥", hint: "laap_tool_search / laap_tool_call（relay :8091）" },
+                { k: "skills", label: "技能库", hint: "skill_route / skill_read（:11528）" },
+                { k: "prefs", label: "偏好积累", hint: "从对话里提炼 lorry 的长期偏好，写进记忆" },
+              ] as const).map((c) => {
+                const on = laapDraft[c.k];
+                return (
+                  <button
+                    key={c.k}
+                    type="button"
+                    role="switch"
+                    aria-checked={on}
+                    className="skc-cap"
+                    data-sw={`laap-${c.k}`}
+                    data-on={on ? "" : undefined}
+                    title={c.hint}
+                    onClick={() => setLaapDraft((p) => ({ ...p, [c.k]: !p[c.k] }))}
+                  >
+                    <i aria-hidden="true" />
+                    <span>{c.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <label className="skc-set-row">
+              <span>语音 Key</span>
+              <input
+                className="skc-set-in"
+                data-set="vokey"
+                type="password"
+                value={voiceKey}
+                placeholder={cfgMeta?.voice?.has_key ? "已保存（留空不改）" : "填 Seeduplex 语音 key"}
+                onChange={(e) => setVoiceKey(e.target.value)}
+                spellCheck={false}
+              />
+            </label>
+            <div className="skc-set-sub">视觉模型</div>
+            <label className="skc-set-row">
+              <span>API 地址</span>
+              <input className="skc-set-in" data-set="vbase" value={visionBase} onChange={(e) => setVisionBase(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>模型</span>
+              <input className="skc-set-in" data-set="vmodel" value={visionModel} onChange={(e) => setVisionModel(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>API Key</span>
+              <input
+                className="skc-set-in"
+                data-set="vkey"
+                type="password"
+                value={visionKey}
+                placeholder={cfgMeta?.vision?.has_key ? "已保存（留空不改）" : "填 key"}
+                onChange={(e) => setVisionKey(e.target.value)}
+                spellCheck={false}
+              />
+            </label>
+            <div className="skc-set-sub">主脑模型（Qwen4）</div>
+            <div className="skc-set-hint" data-brain-resolved={cfgMeta?.models?.resolved?.brain?.primary || ""}>
+              {cfgMeta?.models?.resolved?.brain?.primary
+                ? `现在用：${cfgMeta.models.resolved.brain.primary}`
+                : "留空就走内置路线：本机 qwen4:35b-a3b → 云端备胎"}
+            </div>
+            <label className="skc-set-row">
+              <span>API 地址</span>
+              <input className="skc-set-in" data-set="bbase" value={brainBase} placeholder="http://127.0.0.1:11434/v1（留空=内置）" onChange={(e) => setBrainBase(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>模型</span>
+              <input className="skc-set-in" data-set="bmodel" value={brainModel} placeholder="qwen4:35b-a3b（留空=内置）" onChange={(e) => setBrainModel(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>API Key</span>
+              <input className="skc-set-in" data-set="bkey" type="password" value={brainKey} placeholder="本地不用填" onChange={(e) => setBrainKey(e.target.value)} spellCheck={false} />
+            </label>
+            <div className="skc-set-sub">安全门</div>
+            <div className="skc-seg" role="radiogroup" aria-label="执行模式" data-seg="guard-mode">
+              {[
+                { k: "standard", label: "标准", hint: "只拦危险动作（硬拒）、风险词先问、重复动作防抖" },
+                { k: "confirm_all", label: "都要确认", hint: "所有会改东西的动作都先问一句" },
+                { k: "dry_run", label: "演练", hint: "只说不做，任何动手都拦下" },
+              ].map((o) => (
+                <button
+                  key={o.k}
+                  type="button"
+                  role="radio"
+                  aria-checked={guardMode === o.k}
+                  className="skc-segbtn"
+                  data-guard={o.k}
+                  data-on={guardMode === o.k ? "" : undefined}
+                  title={o.hint}
+                  onClick={() => setGuardMode(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <label className="skc-set-row">
+              <span>动手前静一静 ms</span>
+              <input className="skc-set-in" data-set="calm" value={calmMs} onChange={(e) => setCalmMs(e.target.value)} spellCheck={false} />
+            </label>
+          </div>
+          <footer className="skc-set-foot">
+            <button type="button" className="skc-set-save" onClick={() => void saveSettings()} disabled={cfgSaving}>
+              {cfgSaving ? "保存中…" : "保存并应用"}
+            </button>
+            {windowSurface && (
+              <button
+                type="button"
+                className="skc-set-quit"
+                data-set="quit"
+                title="关掉悬浮球和语音网关"
+                onClick={() => pwApi()?.quit?.()}
+              >
+                退出
+              </button>
+            )}
+            <span className="skc-set-msg" aria-live="polite">
+              {cfgMsg}
+            </span>
+          </footer>
+        </section>
+      )}
+
+      <button
+        type="button"
+        className="skc-orb"
+        onClick={(e) => {
+          if (dragSuppressClick.current) {
+            dragSuppressClick.current = false;
+            e.preventDefault();
+            return;
+          }
+          toggle();
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          void openSettings();
+        }}
+        onPointerDown={(e) => {
+          if (!pwApi()?.drag_move) return;
+          dragRef.current = { x: e.screenX, y: e.screenY, moved: false };
+        }}
+        onPointerMove={(e) => {
+          const d = dragRef.current;
+          if (!d) return;
+          const dx = e.screenX - d.x;
+          const dy = e.screenY - d.y;
+          if (!dx && !dy) return;
+          d.x = e.screenX;
+          d.y = e.screenY;
+          if (Math.abs(dx) + Math.abs(dy) > 2) d.moved = true;
+          pwApi()?.drag_move?.(dx, dy);
+        }}
+        onPointerUp={() => {
+          const d = dragRef.current;
+          dragRef.current = null;
+          if (d?.moved) {
+            dragSuppressClick.current = true;
+            pwApi()?.drag_end?.();
+          }
+        }}
+        onPointerCancel={() => {
+          dragRef.current = null;
+        }}
+        aria-label={open ? "收起对话" : "和 Aris 说话"}
+        aria-expanded={open}
+        title={lastRole === "aris" ? "Aris（右键设置）" : "LAAP-dive（右键设置）"}
+      >
+        <span className="skc-halo" aria-hidden="true" />
+        <canvas className="skc-canvas" ref={canvasRef} aria-hidden="true" />
+        <span className="skc-tag" aria-hidden="true">
+          {theme.label}
+        </span>
+      </button>
+    </div>
+  );
+}

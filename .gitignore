@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 前端
+node_modules/
+web/dist/
+web/.vite/
+
+# 运行时状态（设置里的密钥、聊天账本、任务、日志）——绝不进仓库
+_state/
+*.log
+
+# 打包产物
+dist/
+*.zip
+
+# 本地杂物
+.DS_Store
+Thumbs.db
+*.bak
+*.bak-*
+*.tmp
