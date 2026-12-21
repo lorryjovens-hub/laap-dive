@@ -92,17 +92,18 @@ AGENTS.md            给 AI / 协作者的开发约定
 ## 测试
 
 ```bash
-# 单元测试（不需要网络/模型；用临时 state 隔离）
-python tests/test_proactive_unit.py
-python tests/selftest_roles_guard.py   # 依赖本机环境（ollama 等）时会自适应
-
-# 语法检查（CI 也跑）
-python -m compileall -q app launcher.py
+# 本地门（= CI 的 Python 任务）：编译 + 自动发现 tests/ 下全部单测
+python scripts/dev_check.py
+# 再加前端 typecheck + build（需要 node/npm）
+python scripts/dev_check.py --web
 ```
+
+单个测试也可以直接跑，例如 `python tests/test_proactive_unit.py`；测试不需要网络/模型，用临时 state 隔离。
 
 ## 持续开发
 
 - CI：`.github/workflows/ci.yml`（每次 push / PR：Python 语法 + 单测 + 前端 typecheck/build）
+- 新克隆后跑一次 `git config core.hooksPath scripts/hooks`，启用 pre-push 本地门（这是本地 git 配置，clone 不会带过来）
 - 流程与约定：`AGENTS.md`、`CONTRIBUTING.md`
 - 议题 / PR 模板：`.github/ISSUE_TEMPLATE/`、`.github/pull_request_template.md`
 

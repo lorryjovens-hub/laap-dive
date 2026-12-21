@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """自检：五角色路由（laap_dive_roles）+ 安全门（laap_dive_guard）端到端。
 
-跑法：python _scratch/_selftest_roles_guard.py
+跑法：python tests/selftest_roles_guard.py
 用临时设置文件（LAAP_DIVE_SETTINGS）隔离，不碰真设置。
 """
 import json
@@ -16,6 +16,9 @@ sys.path.insert(0, str(HERE / "app"))
 
 tmp = Path(tempfile.mkdtemp(prefix="dive-guard-test-"))
 os.environ["LAAP_DIVE_SETTINGS"] = str(tmp / "dive-settings.json")
+# 远端候选要求 api_key；这里只用假 key 构造候选链，不会发起请求。
+# 让没有密钥的干净环境（CI / 新机器）也能验证「本机装不下 → 云端备胎」。
+os.environ.setdefault("LAAP_DIVE_VISION_KEY", "test-only-key")
 
 import laap_dive_guard as G  # noqa: E402
 import laap_dive_roles as RL  # noqa: E402

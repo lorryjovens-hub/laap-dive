@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """LAAP-dive 的本地门（= .github/workflows/ci.yml 的本地版）。
 
-    python scripts/dev_check.py            # Python：编译所有 app/*.py + launcher.py + 两个单测
+    python scripts/dev_check.py            # Python：编译所有 app/*.py + launcher.py + 全部单测（tests/ 自动发现）
     python scripts/dev_check.py --web      # 再加前端 typecheck + build（需要 node + npm）
     python scripts/dev_check.py --quick    # 只编译，不跑单测
 
@@ -63,8 +63,8 @@ def main() -> int:
             results.append(("web · typecheck+build", None, "本机没有 npm —— 跳过前端门（CI 会跑）"))
         else:
             if not (WEB / "node_modules").exists():
-                rc, out = run([npm, "install", "--no-audit", "--no-fund"], cwd=WEB, timeout=900)
-                results.append(("web · npm install", rc, "\n".join(out.splitlines()[-3:])))
+                rc, out = run([npm, "ci", "--no-audit", "--no-fund"], cwd=WEB, timeout=900)
+                results.append(("web · npm ci", rc, "\n".join(out.splitlines()[-3:])))
                 if rc != 0:
                     return _report(results)
             rc, out = run([npm, "run", "typecheck"], cwd=WEB)
@@ -88,6 +88,13 @@ def _report(results: list[tuple[str, int | None, str]]) -> int:
             for line in out.splitlines()[-6:]:
                 print(f"        {line}")
     print(f"[dev_check] {'全部通过' if bad == 0 else str(bad) + ' 项失败'}")
+    try:
+        hook = subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=5)
+        if hook.returncode != 0 or hook.stdout.strip() != "scripts/hooks":
+            print("  TIP    pre-push 门还没启用：git config core.hooksPath scripts/hooks")
+    except Exception:  # noqa: BLE001
+        pass
     return 0 if bad == 0 else 1
 
 

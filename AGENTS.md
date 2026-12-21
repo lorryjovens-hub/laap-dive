@@ -30,7 +30,7 @@
 ## 4. 本机开发流程
 
 ```bash
-python scripts/dev_check.py          # = CI 本地版：compile + 两个单测 (+ 前端若装了 node)
+python scripts/dev_check.py          # = CI 本地版：compile + 全部单测（自动发现）(+ 前端若装了 node)
 python scripts/dev_check.py --web    # 连前端 typecheck+build 一起
 ```
 
