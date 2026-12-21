@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python · 语法 + 单测
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 语法检查（app + launcher）
+        run: python -m compileall -q app launcher.py
+      - name: 单测 · 主动观察规则
+        run: python tests/test_proactive_unit.py
+      - name: 单测 · 本地快捷动作口令
+        run: python tests/test_quick_actions.py
+      - name: 单测 · 五角色路由 + 安全门
+        run: python tests/selftest_roles_guard.py
+
+  web:
+    name: Web · typecheck + build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 安装依赖
+        run: npm install --no-audit --no-fund
+      - name: 类型检查
+        run: npm run typecheck
+      - name: 构建（两个页面）
+        run: npm run build
+      - name: 确认产物存在
+        run: test -f dist/skydive-ball.html && test -f dist/skydive-chat-demo.html

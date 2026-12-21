@@ -108,6 +108,23 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
                     "ms": int((time.time() - t0) * 1000), "model": "confirm"}
     except Exception:  # noqa: BLE001
         pass
+    # 本地快捷动作快速通道（不问模型，毫秒级）：调音量 / 静音 / 切标签 / 缩放 / 滚动 / 播放暂停…
+    # 端口与口令来自 DeepDive 的 quick-actions.ps1（MIT），见 laap_dive_actions.py。
+    try:
+        import laap_dive_actions as _ACT  # noqa: PLC0415
+        _q = _ACT.try_quick(q)
+        if _q is not None:
+            _res = _ACT.do(_q)
+            r = _ACT.reply_for(_q, _res)
+            if record:
+                try:
+                    CL.record_turn(q, r, source="typed", session="dive")
+                except Exception:  # noqa: BLE001
+                    pass
+            return {"ok": bool(_res.get("ok")), "reply": r, "tools": ["quick_local"],
+                    "ms": int((time.time() - t0) * 1000), "model": "quick"}
+    except Exception:  # noqa: BLE001
+        pass
     cands = _cfgs()
     if not cands:
         return {"ok": False, "reply": "没有一个模型路线可用（设置里没填 key，本机 Ollama 也没起），我这边文字脑起不来。",

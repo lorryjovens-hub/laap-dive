@@ -307,7 +307,7 @@ def _app_roots() -> list:
 
 
 def _app_paths_registry() -> list:
-    """注册表 App Paths（chrome.exe 这类装在 %LOCALAPPDATA%\Google 里的只有这儿有）。"""
+    r"""注册表 App Paths（chrome.exe 这类装在 %LOCALAPPDATA%\Google 里的只有这儿有）。"""
     try:
         import winreg  # noqa: PLC0415
     except Exception:  # noqa: BLE001
@@ -449,7 +449,36 @@ def open_url(url: str) -> str:
 
 def screen_snapshot(mode: str = "desktop") -> str:
     m = mode if mode in ("desktop", "web", "fast") else "desktop"
-    return _bridge("win_snapshot", {"mode": m}, timeout=30)
+    out = _bridge("win_snapshot", {"mode": m}, timeout=30)
+    if "不可达" in out:
+        # 桥不在（独立安装包）→ 用屏幕 token 编译器当便宜的快照
+        try:
+            import laap_dive_screentok as ST  # noqa: PLC0415
+            info = ST.compile_tokens(deep=False)
+            if info.get("ok"):
+                return "（小智桥不在，下面是屏幕文本 token）\n" + str(info.get("tokens") or "")
+            return f"快照不可用：{info.get('error')}"
+        except Exception as exc:  # noqa: BLE001
+            return f"快照不可用（{type(exc).__name__}: {exc}）"
+    return out
+
+
+def _local_click(label: str = "", x: int | None = None, y: int | None = None) -> str:
+    """桥不在时的本地点击：有坐标点坐标；只有 label 就用 UIA 找（DeepDive 的 uia-find.ps1）。"""
+    try:
+        import laap_dive_input as IN  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return f"本机点击不可用（{type(exc).__name__}: {exc}）"
+    if x is not None and y is not None:
+        ok, detail = IN.click(int(x), int(y))
+        return detail if ok else f"没点成：{detail}"
+    found = IN.uia_find(str(label or ""))
+    items = found.get("items") or []
+    if not found.get("ok") or not items:
+        return found.get("error") or f"屏幕上看不到「{label}」（小智桥不在，只能靠 UIA 找）"
+    cx, cy = items[0].get("center") or [0, 0]
+    ok, detail = IN.click(int(cx), int(cy))
+    return (f"点了「{items[0].get('text') or label}」（{detail}）" if ok else f"找到了但没点成：{detail}")
 
 
 def click(label: str = "", x: int | None = None, y: int | None = None) -> str:
@@ -461,7 +490,10 @@ def click(label: str = "", x: int | None = None, y: int | None = None) -> str:
         args["y"] = int(y)
     if not args:
         return "要点击就得给 label 或 x、y。"
-    return _bridge("win_click", args)
+    out = _bridge("win_click", args)
+    if "不可达" in out:
+        return _local_click(label, x, y)
+    return out
 
 
 def type_text(text: str, label: str = "", enter: bool = False) -> str:
@@ -470,11 +502,29 @@ def type_text(text: str, label: str = "", enter: bool = False) -> str:
         args["label"] = str(label)
     if enter:
         args["enter"] = True
-    return _bridge("win_type", args)
+    out = _bridge("win_type", args)
+    if "不可达" in out:
+        try:
+            import laap_dive_input as IN  # noqa: PLC0415
+            ok, detail = IN.type_text(str(text or ""))
+            if ok and enter:
+                IN.press_shortcut("enter")
+            return detail if ok else f"没打成：{detail}"
+        except Exception as exc:  # noqa: BLE001
+            return f"本机打字不可用（{type(exc).__name__}: {exc}）"
+    return out
 
 
 def press_keys(shortcut: str) -> str:
-    return _bridge("win_key", {"shortcut": str(shortcut or "").strip()})
+    out = _bridge("win_key", {"shortcut": str(shortcut or "").strip()})
+    if "不可达" in out:
+        try:
+            import laap_dive_input as IN  # noqa: PLC0415
+            ok, detail = IN.press_shortcut(str(shortcut or ""))
+            return detail if ok else f"没按成：{detail}"
+        except Exception as exc:  # noqa: BLE001
+            return f"本机按键不可用（{type(exc).__name__}: {exc}）"
+    return out
 
 
 def run_command(command: str) -> str:
@@ -944,6 +994,56 @@ TOOLS.extend([
 ])
 TOOL_CAPABILITY.update({"screen_tokens": "vision", "screen_annotate": "vision"})
 _DISPATCH.update({"screen_tokens": screen_tokens, "screen_annotate": screen_annotate})
+
+
+# ────────────────────────── 本地快捷动作（2026-12-22 集成 DeepDive）──────────────────────────
+# 调音量 / 静音 / 窗口 / 标签页 / 缩放 / 全屏 / 播放暂停 —— 不经过小智桥，自己动手（PowerShell 工人）。
+
+def pc_quick(action: str, count: int = 1, target: str = "") -> str:
+    """本机快捷动作：动作名（volumeup…）或一句中文口令（「音量调小一点」）。"""
+    try:
+        import laap_dive_actions as A  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return f"快捷动作不可用（{type(exc).__name__}: {exc}）"
+    r = A.run(str(action or ""), count=int(count or 1), target=str(target or ""))
+    return str(r.get("reply") or r.get("error") or "做了。")
+
+
+TOOLS.extend([
+    _fn("pc_quick",
+        "本机快捷动作（不经过模型、毫秒级）：调音量/静音（volumeup volumedown muteon muteoff）、窗口（minimize maximize restore）、"
+        "标签页（nexttab previoustab newtab）、页面（refresh back forward zoomin zoomout zoomreset fullscreen）、"
+        "媒体（mediaplay mediapause）。也可以直接传一句中文口令（如「音量调小一点」）。",
+        {"action": {"type": "string", "description": "动作名或一句中文口令"},
+         "count": {"type": "integer", "description": "音量步数/缩放次数，默认 1"},
+         "target": {"type": "string", "description": "mediaplay/mediapause 目标：video|music（可省略）"}},
+        ["action"]),
+])
+_DISPATCH.update({"pc_quick": pc_quick})
+
+
+def highlight_text(text: str) -> str:
+    """在前台窗口找一段文字/按钮 → 截屏画蓝框 → 存图（来自 DeepDive 的 UIA 高亮）。"""
+    try:
+        import laap_dive_input as IN  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return f"高亮不可用（{type(exc).__name__}: {exc}）"
+    r = IN.highlight(str(text or ""))
+    if not r.get("ok"):
+        return str(r.get("error") or "没找到")
+    cx, cy = r.get("center") or [0, 0]
+    where = f"「{r.get('label')}」在 ({round(cx)}, {round(cy)})"
+    if r.get("path"):
+        return f"已高亮 {where}：[[img:{r['path']}]]"
+    return f"找到了 {where}（没画成图：{r.get('error') or ''}）"
+
+
+TOOLS.extend([
+    _fn("highlight_text",
+        "在屏幕上把某个按钮/文字高亮出来给用户看（不点击）：先在前台窗口的辅助功能树里找，找不到就说找不到。",
+        {"text": {"type": "string", "description": "要找的文字/按钮名"}}, ["text"]),
+])
+_DISPATCH.update({"highlight_text": highlight_text})
 
 
 # ────────────────────────── LAAP 门面（2026-12-20 接线）──────────────────────────

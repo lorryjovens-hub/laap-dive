@@ -18,6 +18,8 @@ LAAP-dive 是 LAAP 数字生命体（Aris）在 Windows 桌面上的一个**身�
 | 慢脑 | 长任务异步派给工人进程（`delegate_task`），任务账本落盘，幂等 + 超时 + 独立验收 |
 | 日历 | 按天翻：语音 / 打字 / 主动 / 硬件设备 四源合成时间线（读取 `chat-log.jsonl` + 小智 dialog DB） |
 | 设置页 | 所有开关都在设置里：语音引擎（自动/云端/本地）、主动观察、LAAP 开关、阈值、密钥 |
+| 本地快捷动作 | 「音量小点」「下一个标签」「放大页面」「滚轮向下」「静音」…… 不调模型、不等桥，毫秒级直做（`app/laap_dive_actions.py`）；30 秒内「再来一点」复用上次动作 |
+| 本地输入兜底 | 小智桥不在时，`click / type_text / press_keys` 落 `laap_dive_input.py`（ctypes SendInput），`screen_snapshot` 退化为屏幕 token；`highlight_text` 用 UIA 找元素 → 蓝框截图 |
 
 ## 架构
 
@@ -77,6 +79,7 @@ python scripts/build_dist.py --out <目录> [--zip] [--python-src <自带 python
 
 ```
 app/                 Python 核心（网关 / 控制口 / 文字脑 / 工具表 / 屏幕 token / 主动观察 / 慢脑 / 设置 / 账本 …）
+app/scripts/         PowerShell 动作工人 / UIA 找元素（来自 DeepDive，MIT）
 web/                 前端源码（React + Vite）：SkydiveChat / skydiveOrb / diveAudio / css
 launcher.py          独立包入口：start / stop / status（网关 + 静态页 + 悬浮球窗口）
 scripts/build_dist.py  打独立包
