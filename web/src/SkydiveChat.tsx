@@ -212,7 +212,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [cfgMeta, setCfgMeta] = useState<{
     vision?: { has_key?: boolean };
-    voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } };
+    voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; quick_silent?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } };
     laap?: Record<string, boolean>;
     proactive?: Record<string, unknown>;
     models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
@@ -224,6 +224,8 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [localBargeIn, setLocalBargeIn] = useState(false);
   /** 推测门：半句静音就开始转写+想回答，真静够才放行（pipecat SpeculationGate） */
   const [specOn, setSpecOn] = useState(true);
+  /** 静默快捷：本地口令（静音/音量/标签页/缩放…）直接执行，不问模型、不回话、不播报 */
+  const [quickSilent, setQuickSilent] = useState(true);
   const [laapDraft, setLaapDraft] = useState<{ bridge: boolean; skills: boolean; prefs: boolean }>({ bridge: true, skills: true, prefs: true });
   const [proDraft, setProDraft] = useState<{ enabled: boolean; deep: boolean; judge: boolean }>({ enabled: true, deep: false, judge: true });
   const [capDraft, setCapDraft] = useState<Record<string, boolean>>({});
@@ -945,7 +947,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       const d = (await r.json()) as {
         capabilities?: Record<string, boolean>;
         vision?: { base?: string; model?: string; has_key?: boolean };
-        voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } };
+        voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; quick_silent?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } };
         laap?: Record<string, boolean>;
         proactive?: Record<string, unknown>;
         models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
@@ -962,6 +964,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       setAsrEngine(String(d.voice?.asr_engine || "auto"));
       setLocalBargeIn(Boolean(d.voice?.local_barge_in));
       setSpecOn(d.voice?.speculation !== false);
+      setQuickSilent(d.voice?.quick_silent !== false);
       setLaapDraft({ bridge: d.laap?.bridge !== false, skills: d.laap?.skills !== false, prefs: d.laap?.prefs !== false });
       setProDraft({ enabled: d.proactive?.enabled !== false, deep: Boolean(d.proactive?.deep), judge: d.proactive?.judge !== false });
       setVisionBase(d.vision?.base || "");
@@ -979,7 +982,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     const patch: Record<string, unknown> = {
       capabilities: capDraft,
       vision: { base: visionBase.trim(), model: visionModel.trim() },
-      voice: { engine: voiceEngine, asr_engine: asrEngine, local_barge_in: localBargeIn, speculation: specOn },
+      voice: { engine: voiceEngine, asr_engine: asrEngine, local_barge_in: localBargeIn, speculation: specOn, quick_silent: quickSilent },
       laap: { ...laapDraft },
       proactive: { ...proDraft },
       models: { brain: { base: brainBase.trim(), model: brainModel.trim() } },
@@ -995,7 +998,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      const d = (await r.json()) as { ok?: boolean; error?: string; capabilities?: Record<string, boolean>; vision?: { has_key?: boolean }; voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } }; laap?: Record<string, boolean>; proactive?: Record<string, unknown> };
+      const d = (await r.json()) as { ok?: boolean; error?: string; capabilities?: Record<string, boolean>; vision?: { has_key?: boolean }; voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; quick_silent?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } }; laap?: Record<string, boolean>; proactive?: Record<string, unknown> };
       if (!d.ok) throw new Error(d.error || "保存失败");
       setCapDraft({ ...(d.capabilities || capDraft) });
       setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive });
@@ -1354,6 +1357,19 @@ export default function SkydiveChat(props: SkydiveChatProps) {
               >
                 <i aria-hidden="true" />
                 <span>推测门（先说半句就开算）</span>
+              </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={quickSilent}
+                className="skc-cap"
+                data-sw="voice-quick-silent"
+                data-on={quickSilent ? "" : undefined}
+                title="本地口令（音量、静音、标签页、缩放、播放暂停…）直接执行：不问模型、不回话、不播报；失败才交回快脑"
+                onClick={() => setQuickSilent((v) => !v)}
+              >
+                <i aria-hidden="true" />
+                <span>快捷口令静默执行</span>
               </button>
             </div>
             <div className="skc-set-sub">主动观察</div>

@@ -414,6 +414,28 @@ async def local_session(client, cid: str) -> None:
             _G2.note_user_text(text)
         except Exception:  # noqa: BLE001
             pass
+        # 静默快捷：本地口令直接做，不问模型、不回话、不播报（DeepDive 的 quickAction 语义）。
+        # 失败才交回快脑；成功的这一轮不写对话、不进慢脑。
+        try:
+            import laap_dive_quick as _QK  # noqa: PLC0415
+            _quick = await asyncio.to_thread(_QK.run, text)
+        except Exception as _qexc:  # noqa: BLE001
+            _log("quick", f"{cid} 静默快捷出错，交回快脑：{type(_qexc).__name__}: {_qexc}")
+            _quick = None
+        if _quick is not None and _quick.get("ok"):
+            st["cancel"] = True  # 停掉可能还在播的上一句
+            await _send_json(client, {"type": "quick", "action": _quick.get("action"), "ok": True,
+                                      "silent": True, "ms": _quick.get("ms")})
+            try:
+                import laap_dive_nerve as _NV  # noqa: PLC0415
+                _NV.event("dive.quick", kind="local_voice", action=str(_quick.get("action") or ""),
+                          ms=_quick.get("ms"))
+            except Exception:  # noqa: BLE001
+                pass
+            await set_state("listening")
+            return
+        if _quick is not None:
+            _log("quick", f"{cid} 静默快捷失败，交回快脑：{_quick.get('error')}")
         await set_state("thinking")
         if res is None:
             res = await asyncio.to_thread(TB.ask, text, None, False)
@@ -534,6 +556,14 @@ async def local_session(client, cid: str) -> None:
                         t0 = await asyncio.to_thread(LV.asr_wav, wav0)
                         if not (t0 or "").strip():
                             return None
+                        # 本地口令：不提前执行、也不问模型（确认后由 turn() 静默执行一次）。
+                        try:
+                            import laap_dive_quick as _QK  # noqa: PLC0415
+                            if await asyncio.to_thread(_QK.plan, t0) is not None:
+                                return {"text": t0, "res": {"ok": True, "reply": "", "silent": True,
+                                                             "tools": ["quick_local"], "model": "quick"}}
+                        except Exception as _sexc:  # noqa: BLE001
+                            _log("quick", f"{cid} 推测门快捷判断失败：{type(_sexc).__name__}: {_sexc}")
                         r0 = await asyncio.to_thread(TB.ask, t0, None, False)
                         return {"text": t0, "res": r0}
 
@@ -668,6 +698,14 @@ async def handle(client) -> None:
                 if len(recent) > 8:
                     recent.pop(0)
 
+                # 静默快捷做完后的一小段窗口：把云端这一轮的文字/音频/工具调用压掉。
+                if time.monotonic() < float(state.get("quick_silent_until") or 0.0) and t in {
+                    "response.output_text.delta", "response.output_text.done",
+                    "response.output_audio.started", "response.output_audio.delta",
+                    "response.output_audio.done", "response.done", "response.canceled",
+                    "response.function_call_arguments.done",
+                }:
+                    continue
                 if t == "session.created":
                     state["ready"] = True
                     await to_client({"type": "ready", "session": (ev.get("session") or {}).get("id")})
@@ -676,6 +714,7 @@ async def handle(client) -> None:
                     state["pending"].clear()
                     await set_state("listening")
                 elif t == "conversation.item.input_audio_transcription.started":
+                    state.pop("quick_silent_until", None)
                     if state.get("last_state") == "speaking":
                         # 他开口打断了：把还没播完的音频丢掉（不用等他这轮说完）
                         await to_client({"type": "canceled"})
@@ -685,13 +724,42 @@ async def handle(client) -> None:
                     # 豆包的 delta 是「累计文本」不是增量：直接把它当当前全文用
                     await to_client({"type": "transcript", "text": str(ev.get("delta") or ""), "final": False})
                 elif t == "conversation.item.input_audio_transcription.completed":
+                    text = str(ev.get("text") or "")
                     try:
                         import laap_dive_guard as _G3  # noqa: PLC0415
-                        _G3.note_user_text(str(ev.get("text") or ""))
+                        _G3.note_user_text(text)
                     except Exception:  # noqa: BLE001
                         pass
-                    await to_client({"type": "transcript", "text": str(ev.get("text") or ""), "final": True})
-                    state["last_user"] = str(ev.get("text") or "")
+                    await to_client({"type": "transcript", "text": text, "final": True})
+                    # 静默快捷：本地口令直接做。用户的音频与转写都经过云端，所以取消只能尽力：
+                    # 模型若抢在转写前已经开始出声，那一小段可能已经放出去了（见 docs 的边界说明）。
+                    _quick = None
+                    try:
+                        import laap_dive_quick as _QK  # noqa: PLC0415
+                        _plan = await asyncio.to_thread(_QK.plan, text)
+                        if _plan is not None:
+                            _quick = await asyncio.to_thread(_QK.execute, _plan)
+                    except Exception as _qexc:  # noqa: BLE001
+                        _log("quick", f"{cid} 云端静默快捷出错：{type(_qexc).__name__}: {_qexc}")
+                    if _quick is not None and _quick.get("ok"):
+                        try:
+                            await up.send(json.dumps({"type": "response.cancel"}))
+                        except Exception as _cexc:  # noqa: BLE001
+                            _log("quick", f"{cid} 取消云端回复失败：{type(_cexc).__name__}: {_cexc}")
+                        state["quick_silent_until"] = time.monotonic() + 4.0
+                        await to_client({"type": "quick", "action": _quick.get("action"), "ok": True,
+                                         "silent": True, "ms": _quick.get("ms")})
+                        try:
+                            import laap_dive_nerve as _NV  # noqa: PLC0415
+                            _NV.event("dive.quick", kind="cloud_voice",
+                                      action=str(_quick.get("action") or ""), ms=_quick.get("ms"))
+                        except Exception:  # noqa: BLE001
+                            pass
+                        await set_state("listening")
+                        continue
+                    if _quick is not None:
+                        _log("quick", f"{cid} 云端静默快捷失败，交回云端：{_quick.get('error')}")
+                    state["last_user"] = text
                     await set_state("thinking")
                 elif t == "conversation.item.input_audio_transcription.failed":
                     await to_client({"type": "error", "stage": "asr", "message": str(ev.get("message") or "asr failed")})

@@ -18,7 +18,7 @@ LAAP-dive 是 LAAP 数字生命体（Aris）在 Windows 桌面上的一个**身�
 | 慢脑 | 长任务异步派给工人进程（`delegate_task`），任务账本落盘，幂等 + 超时 + 独立验收 |
 | 日历 | 按天翻：语音 / 打字 / 主动 / 硬件设备 四源合成时间线（读取 `chat-log.jsonl` + 小智 dialog DB） |
 | 设置页 | 所有开关都在设置里：语音引擎（自动/云端/本地）、主动观察、LAAP 开关、阈值、密钥 |
-| 本地快捷动作 | 「音量小点」「下一个标签」「放大页面」「滚轮向下」「静音」…… 不调模型、不等桥，毫秒级直做（`app/laap_dive_actions.py`）；30 秒内「再来一点」复用上次动作 |
+| 静默快捷执行 | 语音里的本地口令（音量 / 静音 / 标签页 / 缩放 / 滚动 / 播放暂停…）**直接做，不问模型、不回话、不播报**（`app/laap_dive_quick.py`，`voice.quick_silent` 默认开）；失败才交回快脑。30 秒内「再来一点」复用上次动作 |
 | 本地输入兜底 | 小智桥不在时，`click / type_text / press_keys` 落 `laap_dive_input.py`（ctypes SendInput），`screen_snapshot` 退化为屏幕 token；`highlight_text` 用 UIA 找元素 → 蓝框截图 |
 
 ## 架构
