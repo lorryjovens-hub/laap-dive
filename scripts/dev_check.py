@@ -58,7 +58,7 @@ def main() -> int:
     if a.web:
         npm = shutil.which("npm") or shutil.which("npm.cmd")
         if not npm:
-            results.append(("web · typecheck+build", 127, "本机没有 npm —— 跳过前端门（CI 会跑）"))
+            results.append(("web · typecheck+build", None, "本机没有 npm —— 跳过前端门（CI 会跑）"))
         else:
             if not (WEB / "node_modules").exists():
                 rc, out = run([npm, "install", "--no-audit", "--no-fund"], cwd=WEB, timeout=900)
@@ -72,10 +72,13 @@ def main() -> int:
     return _report(results)
 
 
-def _report(results: list[tuple[str, int, str]]) -> int:
+def _report(results: list[tuple[str, int | None, str]]) -> int:
     print("\n[dev_check]")
     bad = 0
     for name, rc, out in results:
+        if rc is None:
+            print(f"  SKIP  {name}  ({out})")
+            continue
         mark = "PASS" if rc == 0 else "FAIL"
         bad += rc != 0
         print(f"  {mark}  {name}")

@@ -64,7 +64,9 @@ git tag v0.3.x && git push --tags
 
 ## 6. 现状与缺口
 
-- [x] CI：python 编译 + 2 组单测（proactive 规则 / 五角色路由 + 安全门）+ web typecheck/build
+- [x] CI 文件：`.github/workflows/ci.yml`（python 编译 + 3 组单测；web typecheck/build）
 - [x] dev_check / devloop / 模板 / AGENTS.md
+- [x] **pre-push 本地门**：`git config core.hooksPath scripts/hooks`（仓库已配）。推之前自动跑 `dev_check.py`；`GIT_SKIP_CHECK=1 git push` 可临时跳过。
+- [!] **GitHub Actions 目前被账单拦住**：这个账号在私有仓库上的 Actions 报了 *“recent account payments have failed or your spending limit needs to be increased”*（run 50888995746，7s 失败，步骤没启动）。修好 GitHub Billing（设置付款方式/调 spending limit）后 CI 会自动生效，不需要改 workflow。在那之前，本地门（dev_check + pre-push hook）就是真门。
 - [ ] 自动发版 workflow（GitHub Actions 里没有自带 Python 运行时，要另做下载 python-embed + pip 的步骤）
 - [ ] 真机冒烟自动化（语音全双工需要麦克风与 key —— 不进 CI）

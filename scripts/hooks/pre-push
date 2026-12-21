@@ -1,0 +1,17 @@
+#!/bin/sh
+# LAAP-dive 的 pre-push 本地门（CI 的替补）：推之前把 dev_check 跑一遍。
+# 安装：git config core.hooksPath scripts/hooks
+# 临时跳过：GIT_SKIP_CHECK=1 git push
+if [ "${GIT_SKIP_CHECK:-0}" = "1" ]; then
+  echo "[pre-push] GIT_SKIP_CHECK=1 → 跳过 dev_check"
+  exit 0
+fi
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$ROOT" || exit 0
+if command -v python >/dev/null 2>&1; then PY=python; elif command -v python3 >/dev/null 2>&1; then PY=python3; else
+  echo "[pre-push] 找不到 python，跳过 dev_check"; exit 0
+fi
+"$PY" scripts/dev_check.py || {
+  echo "[pre-push] dev_check 没过 —— 先修再推（或 GIT_SKIP_CHECK=1 git push 强行跳过）"
+  exit 1
+}
