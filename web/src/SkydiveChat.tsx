@@ -175,6 +175,9 @@ export interface SkydiveChatProps {
 
 let msgSeq = 0;
 const nextId = (p: string) => `${p}-${Date.now()}-${msgSeq++}`;
+/** 虚拟声卡（VB-Audio CABLE Output / Voicemeeter / 声音映射器 / 立体声混音）—— 选它当麦就是全 0。 */
+const isVirtualMicLabel = (s: string) =>
+  /(virtual|cable|voicemeeter|vb[-_ ]?audio|sound mapper|mapper|映射器|stereo mix|立体声混音)/i.test(s || "");
 
 export default function SkydiveChat(props: SkydiveChatProps) {
   const {
@@ -221,6 +224,13 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [voiceEngine, setVoiceEngine] = useState("auto");
   /** 转写引擎：auto 有 SenseVoice 模型就用它否则 :8762 / server 只 :8762 / sensevoice 只用 SenseVoice */
   const [asrEngine, setAsrEngine] = useState("auto");
+  /** 麦克风：可指定设备（存 localStorage skc_mic_id，空=自动优先真麦）；micRev 变一下重取流 */
+  const [micDevices, setMicDevices] = useState<Array<{ id: string; label: string }>>([]);
+  const [micName, setMicName] = useState("");
+  const [micRev, setMicRev] = useState(0);
+  const [micPick, setMicPick] = useState<string>(() => {
+    try { return window.localStorage.getItem("skc_mic_id") || ""; } catch { return ""; }
+  });
   const [localBargeIn, setLocalBargeIn] = useState(false);
   /** 推测门：半句静音就开始转写+想回答，真静够才放行（pipecat SpeculationGate） */
   const [specOn, setSpecOn] = useState(true);
@@ -449,6 +459,31 @@ export default function SkydiveChat(props: SkydiveChatProps) {
           stream.getTracks().forEach((tr) => tr.stop());
           return;
         }
+
+        /* 选麦：指定过就用指定的；没指定而系统默认是虚拟声卡（CABLE Output / Voicemeeter 这类天生静音）
+           就换成第一只真麦。2026-12-22 踩过：Windows 默认输入变成 CABLE Output，界面「全双工」却发了一堆 0。 */
+        try {
+          const list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+          setMicDevices(list.map((d) => ({ id: d.deviceId, label: d.label || "（未命名设备）" })));
+          const labelOf = (id: string) => list.find((d) => d.deviceId === id)?.label || "";
+          const curId = stream.getAudioTracks()[0]?.getSettings?.().deviceId || "";
+          let want = "";
+          try { want = window.localStorage.getItem("skc_mic_id") || ""; } catch { /* ignore */ }
+          const hasWant = Boolean(want) && list.some((d) => d.deviceId === want);
+          if ((hasWant && want !== curId) || (!hasWant && isVirtualMicLabel(labelOf(curId)))) {
+            const target = hasWant ? want : list.find((d) => d.label && !isVirtualMicLabel(d.label))?.deviceId || "";
+            if (target && target !== curId) {
+              const st2 = await navigator.mediaDevices.getUserMedia({
+                audio: { deviceId: { exact: target }, echoCancellation: true, noiseSuppression: true },
+              });
+              stream.getTracks().forEach((tr) => tr.stop());
+              stream = st2;
+            }
+          }
+          const finalId = stream.getAudioTracks()[0]?.getSettings?.().deviceId || "";
+          setMicName(labelOf(finalId));
+        } catch { /* 枚举/切换失败就用现有的流，不挡主流程 */ }
+
         const Ctor =
           window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!Ctor) throw new Error("no-audiocontext");
@@ -847,7 +882,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       setLive(null);
       levelRef.current = 0;
     };
-  }, [open, mic, wsUrl]);
+  }, [open, mic, wsUrl, micRev]);
 
   /* ───────────────── 想的时候轮播字 ───────────────── */
   useEffect(() => {
@@ -940,6 +975,10 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const openSettings = useCallback(async () => {
     setSettingsOpen(true);
     setCfgMsg("");
+    try {
+      const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+      if (devs.length) setMicDevices(devs.map((d) => ({ id: d.deviceId, label: d.label || "（未命名设备）" })));
+    } catch { /* ignore */ }
     try {
       const r = await fetch(controlUrl + "/config");
       const d = (await r.json()) as {
@@ -1327,6 +1366,38 @@ export default function SkydiveChat(props: SkydiveChatProps) {
               {cfgMeta?.voice?.local?.ok
                 ? `本机语音在线（ASR${cfgMeta.voice.local.asr_loaded ? "✓" : "✗"} · TTS${cfgMeta.voice.local.tts_loaded ? "✓" : "✗"}）`
                 : "本机语音服务不在（127.0.0.1:8762）—— 本地兑底用不了"}
+            </div>
+            <div className="skc-set-sub">麦克风</div>
+            <label className="skc-set-row">
+              <span>输入设备</span>
+              <select
+                className="skc-set-in"
+                data-set="mic"
+                aria-label="麦克风"
+                value={micPick}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setMicPick(v);
+                  try {
+                    if (v) window.localStorage.setItem("skc_mic_id", v);
+                    else window.localStorage.removeItem("skc_mic_id");
+                  } catch { /* ignore */ }
+                  setMicRev((n) => n + 1);
+                }}
+              >
+                <option value="">自动（优先真麦克风）</option>
+                {micDevices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.label}
+                    {isVirtualMicLabel(d.label) ? " · 虚拟" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="skc-set-hint" data-mic-name={micName || ""} data-mic-virtual={micName && isVirtualMicLabel(micName) ? "1" : "0"}>
+              {micName
+                ? `在用：${micName}${isVirtualMicLabel(micName) ? "（这是虚拟声卡，没声音——换一只真麦克风）" : ""}`
+                : "还没取到麦克风"}
             </div>
             <div className="skc-caps" role="group" aria-label="本地语音打断">
               <button
