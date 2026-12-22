@@ -623,6 +623,22 @@ async def handle(client) -> None:
         try:
             async for msg in client:
                 if isinstance(msg, (bytes, bytearray)):
+                    state["audio_bytes"] = state.get("audio_bytes", 0) + len(msg)
+                    state["audio_frames"] = state.get("audio_frames", 0) + 1
+                    try:  # 电频峰值：分辨「浏览器发的是真声音还是全 0」（听不到时第一条要查的事）
+                        import array as _array
+                        _a = _array.array("h")
+                        _a.frombytes(bytes(msg[: len(msg) // 2 * 2]))
+                        _pk = (max(abs(min(_a)), abs(max(_a))) / 32768.0) if _a else 0.0
+                        if _pk > state.get("audio_peak", 0.0):
+                            state["audio_peak"] = _pk
+                    except Exception:  # noqa: BLE001
+                        pass
+                    now = time.monotonic()
+                    if now - state.get("audio_log_t", 0.0) > 10.0:
+                        state["audio_log_t"] = now
+                        _log("audio", f"{cid} 收到浏览器音频 {state['audio_bytes']} 字节 / {state['audio_frames']} 帧 ready={state['ready']} 峰值={state.get('audio_peak', 0.0):.3f}")
+                        state["audio_peak"] = 0.0
                     if not state["ready"]:
                         state["pending"].append(bytes(msg))
                         if len(state["pending"]) > 150:  # 最多压 3 秒，多了就丢最旧
@@ -740,7 +756,7 @@ async def handle(client) -> None:
             _log("up→br", f"{cid} {type(exc).__name__}: {exc}")
         finally:
             # 上游为什么没了要写清楚（之前只有一句 closed，连着断了一晚查不出来）
-            _log("up-end", f"{cid} why={why} after={int((time.monotonic() - state['t0']) * 1000)}ms recent={recent[-5:]}")
+            _log("up-end", f"{cid} why={why} after={int((time.monotonic() - state['t0']) * 1000)}ms audio={state.get('audio_bytes', 0)}B recent={recent[-5:]}")
             closed.set()
 
     try:
