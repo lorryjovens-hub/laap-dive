@@ -41,11 +41,36 @@ def _post_json(url: str, payload: dict, timeout: float = 20, headers: dict | Non
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
+def _gate_token_paths() -> list[Path]:
+    r"""记忆门钥匙可能在哪。
+
+    2026-12-22 实测：dive 说的是「记门钥匙读不到（state/memory_gate/gate.token）」。
+    根因是打包版的 LAAP_ROOT 指向包目录（D:\LAAP\dist\laap-dive），于是
+    GATE_TOKEN_FILE = 包目录/state/memory_gate/gate.token —— 那不存在；真钥匙在
+    本机主仓 D:\LAAP\state\memory_gate\gate.token。这里是「先看 env、再看包、
+    再看主仓」的候选列表。
+    """
+    out: list[Path] = []
+    env = (os.environ.get("LAAP_MEMORY_GATE_TOKEN_FILE") or "").strip()
+    if env:
+        out.append(Path(env))
+    for root in (LAAP, Path(r"D:\LAAP"), Path.home() / ".laap"):
+        for rel in ("state/memory_gate/gate.token", "gate.token"):
+            p = root / rel
+            if p not in out:
+                out.append(p)
+    return out
+
+
 def _gate_token() -> str:
-    try:
-        return GATE_TOKEN_FILE.read_text("utf-8").strip()
-    except OSError:
-        return ""
+    for p in _gate_token_paths():
+        try:
+            tok = p.read_text("utf-8").strip()
+            if tok:
+                return tok
+        except OSError:
+            continue
+    return ""
 
 
 # ────────────────────────── 联网搜索 ──────────────────────────
@@ -96,7 +121,12 @@ def _parse_so(html: str, n: int = 5) -> list[str]:
         snip = body
         if title and snip.startswith(title):
             snip = snip[len(title):].strip()
-        out.append(f"{len(out) + 1}. {title}｜{snip[:200]}")
+        # 链接一定要带出来：以前只给标题+摘要，模型想「打开」某条结果时只能猜地址，
+        # 实测猜出来的是编的（爱奇艺 v_xxx 之类）——打开必错。
+        a = li.select_one("h3 a[href], a[href]")
+        href = (a.get("href") or "").strip() if a else ""
+        tail = f"｜{href}" if href.startswith(("http://", "https://")) else ""
+        out.append(f"{len(out) + 1}. {title}｜{snip[:200]}{tail}")
         if len(out) >= n:
             break
     return out
@@ -116,7 +146,9 @@ def _parse_bing(html: str, n: int = 5) -> list[str]:
         p = li.find("p")
         snip = p.get_text(" ", strip=True) if p else li.get_text(" ", strip=True)[:180]
         if title:
-            out.append(f"{len(out) + 1}. {title}｜{snip[:180]}")
+            href = (a.get("href") or "").strip()
+            tail = f"｜{href}" if href.startswith(("http://", "https://")) else ""
+            out.append(f"{len(out) + 1}. {title}｜{snip[:180]}{tail}")
         if len(out) >= n:
             break
     return out
@@ -148,6 +180,9 @@ def _search_one(name: str, url: str, parser, q: str, out: "queue.Queue") -> None
         pass
 
 
+_NOISE_TITLES = ("其他人还搜了", "相关推荐", "大家还在搜", "相关搜索", "猜你喜欢")
+
+
 def _parse_quark(html: str, n: int = 5) -> list[str]:
     """夸克搜索（quark.sm.cn）——实测 1.1s 且结果对题；HTML 是内嵌水合的 qk-card。"""
     from bs4 import BeautifulSoup
@@ -161,9 +196,17 @@ def _parse_quark(html: str, n: int = 5) -> list[str]:
         title = t.get_text(" ", strip=True)
         if not title:
             continue
+        # 「其他人还搜了」「相关推荐」这类不是结果，是推荐框；带着夸克站内搜索链接，
+        # 模型会当成「第 3 条结果」去打开，打开的还是个搜索页。
+        if any(k in title for k in _NOISE_TITLES):
+            continue
         p = card.select_one(".qk-paragraph-text")
         snip = p.get_text(" ", strip=True) if p else card.get_text(" ", strip=True)[:200]
-        out.append(f"{len(out) + 1}. {title[:90]}\uff5c{snip[:200]}")
+        # 夸克卡片里第一个 a 就是落地页（实测是 youku/bilibili/官网 真地址）
+        a = card.find("a", href=True)
+        href = (a.get("href") or "").strip() if a else ""
+        tail = f"｜{href}" if href.startswith(("http://", "https://")) else ""
+        out.append(f"{len(out) + 1}. {title[:90]}｜{snip[:200]}{tail}")
         if len(out) >= n:
             break
     return out
@@ -269,7 +312,8 @@ def _local_peer() -> str:
 
 # ── 打开任何软件：目录/开始菜单 → 本地 exe 索引 → 小智桥 ──────────────────────────
 
-_APP_INDEX_FILE = LAAP / "laap-hardware" / "_state" / "dive-app-index.json"
+_APP_INDEX_FILE = Path(os.environ.get("LAAP_DIVE_APP_INDEX") or (
+    Path(os.environ.get("LAAP_DIVE_STATE_DIR") or (Path(__file__).resolve().parent / "_state")) / "dive-app-index.json"))
 _APP_INDEX: dict = {"at": 0.0, "items": []}
 _APP_LOCK = threading.Lock()
 _APP_BUSY = False
@@ -481,7 +525,54 @@ def _local_click(label: str = "", x: int | None = None, y: int | None = None) ->
     return (f"点了「{items[0].get('text') or label}」（{detail}）" if ok else f"找到了但没点成：{detail}")
 
 
+def _click_by_label(label: str) -> str:
+    """按名字点：UIA 找（快，Win32 应用有树）→ 找不到就用视觉定位（Chromium / WinUI 的 UIA 树是空的）。"""
+    nm = str(label or "").strip()
+    if not nm:
+        return ""
+    try:
+        import laap_dive_input as IN  # noqa: PLC0415
+        found = IN.uia_find(nm)
+        items = found.get("items") or []
+        if found.get("ok") and items:
+            cx, cy = (items[0].get("center") or [0, 0])[:2]
+            ok, detail = IN.click(int(cx), int(cy))
+            if ok:
+                return f"点了「{items[0].get('text') or nm}」（UIA 找到，{detail}）"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import laap_dive_vision as V  # noqa: PLC0415
+        loc = V.locate_on_screen(nm)
+        if loc.get("ok"):
+            import laap_dive_input as IN  # noqa: PLC0415
+            ok, detail = IN.click(int(loc["x"]), int(loc["y"]))
+            if ok:
+                return f"点了「{nm}」（视觉定位 {loc['x']},{loc['y']}，{detail}）"
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def click(label: str = "", x: int | None = None, y: int | None = None) -> str:
+    """点一下。
+
+    有坐标就本地 SendInput 直接点（~60ms）——不走桥：桥后面是 Windows-MCP，
+    它在 lorry 正用鼠标时会拿 USER_CONTROL 把我们挡回去等 9 秒，而且桥的控制口单线程，一堵全堵。
+    label 只能走桥（UIA 按名字找元素）。
+    """
+    if x is not None and y is not None and not label:
+        try:
+            import laap_dive_input as IN  # noqa: PLC0415
+            ok, detail = IN.click(int(x), int(y))
+            if ok:
+                return detail
+        except Exception:  # noqa: BLE001
+            pass
+    if label and (x is None or y is None):
+        hit = _click_by_label(label)
+        if hit:
+            return hit
     args: dict = {}
     if label:
         args["label"] = str(label)
@@ -491,22 +582,34 @@ def click(label: str = "", x: int | None = None, y: int | None = None) -> str:
     if not args:
         return "要点击就得给 label 或 x、y。"
     out = _bridge("win_click", args)
-    if "不可达" in out:
+    if "不可达" in out or "超时" in out or "TimeoutError" in out:
         return _local_click(label, x, y)
     return out
 
 
 def type_text(text: str, label: str = "", enter: bool = False) -> str:
-    args: dict = {"text": str(text or "")}
+    """往上打一段字。没给 label（打到当前焦点）就本地 SendInput 直打，毫秒级、不走桥。"""
+    t = str(text or "")
+    if t and not label:
+        try:
+            import laap_dive_input as IN  # noqa: PLC0415
+            ok, detail = IN.type_text(t)
+            if ok:
+                if enter:
+                    IN.press_shortcut("enter")
+                return detail
+        except Exception:  # noqa: BLE001
+            pass
+    args: dict = {"text": t}
     if label:
         args["label"] = str(label)
     if enter:
         args["enter"] = True
     out = _bridge("win_type", args)
-    if "不可达" in out:
+    if "不可达" in out or "超时" in out or "TimeoutError" in out:
         try:
             import laap_dive_input as IN  # noqa: PLC0415
-            ok, detail = IN.type_text(str(text or ""))
+            ok, detail = IN.type_text(t)
             if ok and enter:
                 IN.press_shortcut("enter")
             return detail if ok else f"没打成：{detail}"
@@ -516,14 +619,94 @@ def type_text(text: str, label: str = "", enter: bool = False) -> str:
 
 
 def press_keys(shortcut: str) -> str:
-    out = _bridge("win_key", {"shortcut": str(shortcut or "").strip()})
-    if "不可达" in out:
+    ks = str(shortcut or "").strip()
+    try:
+        import laap_dive_input as IN  # noqa: PLC0415
+        ok, detail = IN.press_shortcut(ks)
+        if ok:
+            return detail
+    except Exception:  # noqa: BLE001
+        pass
+    out = _bridge("win_key", {"shortcut": ks})
+    if "不可达" in out or "超时" in out or "TimeoutError" in out:
+        return f"没按成：{ks}"
+    return out
+
+
+def fast_steps(steps, expect=None, timeout_s: float = 4.0) -> str:
+    """一串键鼠动作，一次调用连着做完（本地 SendInput，毫秒级）。
+
+    为什么要批量：一步一个工具调用，每步都要回模型绕一圈（1~2 秒），五步就是十几秒——
+    用户看到的就是「点半天不动」。DeepDive 的 cua_run_code 就是这个思路（把整段写进一次调用）。
+    这里更轻：直接给动作数组，不要求模型写代码。
+    """
+    import laap_dive_input as IN  # noqa: PLC0415
+
+    if isinstance(steps, str):
         try:
-            import laap_dive_input as IN  # noqa: PLC0415
-            ok, detail = IN.press_shortcut(str(shortcut or ""))
-            return detail if ok else f"没按成：{detail}"
+            steps = json.loads(steps)
+        except Exception:  # noqa: BLE001
+            return "steps 要是一个动作数组（或它的 JSON 文本）。"
+    if not isinstance(steps, list) or not steps:
+        return "steps 是空的，没什么可做。"
+    _before = None
+    if expect:
+        try:
+            import laap_dive_verify as _V  # noqa: PLC0415
+            _before = _V.state()
+        except Exception:  # noqa: BLE001
+            _before = None
+    logs: list[str] = []
+    t0 = time.time()
+    for i, raw in enumerate(steps[:60], 1):
+        if not isinstance(raw, dict):
+            logs.append(f"{i}. ✗ 跳过（不是对象）")
+            continue
+        kind = str(raw.get("do") or raw.get("type") or raw.get("action") or "").strip().lower()
+        ok, detail = True, ""
+        if kind in ("type", "text", "打字"):
+            ok, detail = IN.type_text(str(raw.get("text") or ""))
+        elif kind in ("key", "shortcut", "press_keys", "键"):
+            ok, detail = IN.press_shortcut(str(raw.get("shortcut") or raw.get("key") or ""))
+        elif kind in ("click", "点", "点击"):
+            x, y = raw.get("x"), raw.get("y")
+            if x is not None and y is not None:
+                ok, detail = IN.click(int(x), int(y), str(raw.get("button") or "left"), bool(raw.get("double")))
+            else:
+                label = str(raw.get("label") or raw.get("text") or "")
+                found = IN.uia_find(label) if label else {"ok": False, "items": []}
+                items = found.get("items") or []
+                if found.get("ok") and items:
+                    cx, cy = items[0].get("center") or [0, 0]
+                    ok, detail = IN.click(int(cx), int(cy))
+                else:
+                    ok, detail = False, f"屏幕上看不到「{label}」（UIA 找不到，给坐标更快）"
+        elif kind in ("move", "移"):
+            ok, detail = IN.move(int(raw.get("x") or 0), int(raw.get("y") or 0))
+        elif kind in ("wait", "等", "sleep"):
+            ms = int(raw.get("ms") or 300)
+            time.sleep(max(0, ms) / 1000.0)
+            detail = f"等了 {ms}ms"
+        elif kind in ("focus", "窗口", "前景"):
+            ok, detail = IN.focus(str(raw.get("title") or raw.get("text") or ""))
+        elif kind in ("scroll", "滚", "滚动"):
+            ok, detail = IN.scroll(int(raw.get("notches") or raw.get("n") or 3), raw.get("x"), raw.get("y"))
+        else:
+            ok, detail = False, f"不认识的动作：{kind!r}"
+        logs.append(f"{i}. {'✓' if ok else '✗'} {detail}")
+        if not ok:
+            logs.append(f"停在第 {i} 步（后面的没做）。")
+            break
+    out = f"做了 {len(logs)} 步，共 {int((time.time() - t0) * 1000)}ms：" + chr(10) + chr(10).join(logs)
+    if expect:
+        try:
+            import laap_dive_verify as _V2  # noqa: PLC0415
+            res = _V2.wait_for(expect, timeout_s=float(timeout_s or 0), before=_before)
+            out += chr(10) + "期望" + ("成立 ✓：" if res.get("ok") else "没成立 ✗：") + str(res.get("why") or "")
+            if not res.get("ok"):
+                out += chr(10) + "（没成立就换一招再试，别原样硬试；或者把看到的情况说给 lorry。）"
         except Exception as exc:  # noqa: BLE001
-            return f"本机按键不可用（{type(exc).__name__}: {exc}）"
+            out += chr(10) + f"期望没判成（{type(exc).__name__}: {exc}）"
     return out
 
 
@@ -555,6 +738,9 @@ def memory_recall(query: str) -> str:
     tok = _gate_token()
     if not tok:
         return "LAAP 记忆门的钥匙读不到（state/memory_gate/gate.token）。"
+    q = str(query or "").strip()
+    # 只走 /recent + 关键词重排：语义召回 /recall 目前会把单线程的记忆门堵死（实测 60s 无响应），
+    # 一走它全系统的记忆都跟着卡。等门并发化/索引修好再切回来（见 docs 第 12 节）。
     try:
         d = _post_json(MEMGATE + "/recent", {"n": 80}, timeout=6, headers={"Authorization": "Bearer " + tok})
     except Exception as exc:  # noqa: BLE001
@@ -665,20 +851,80 @@ def delegate_task(goal: str = "", kind: str = "auto") -> str:
             f"你先跟 lorry 说一声「好，我让慢脑去做，好了叫你」，别干等，也别假装已经做完了。")
 
 
+def _batch_text(rec: dict) -> str:
+    st = {"running": "在跑", "done": "全做完", "partial": "部分完成", "failed": "失败"}.get(
+        str(rec.get("status") or ""), str(rec.get("status")))
+    lines = [f"{rec.get('id')}｜{st}｜{rec.get('summary') or ''}"]
+    for i, it in enumerate(rec.get("items") or [], 1):
+        flag = "✓" if it.get("status") == "done" else ("…" if it.get("status") in ("queued", "running") else "✗")
+        lines.append(f"  {i}. {flag} {it.get('name')}（{it.get('ms')}ms）：{str(it.get('output') or '')[:200]}")
+    return chr(10).join(lines)
+
+
+def run_parallel(calls, wait_s: int = 8) -> str:
+    """一次同时做几件事（线程池并发）。只读工具才可并行；有动手的会被拒。"""
+    import laap_dive_batch as B  # noqa: PLC0415
+
+    if isinstance(calls, str):
+        try:
+            calls = json.loads(calls)
+        except Exception:  # noqa: BLE001
+            return "calls 要是一个数组。"
+    if not isinstance(calls, list) or not calls:
+        return "calls 是空的，没什么可并发。"
+    why = B.validate(calls)
+    if why:
+        return why
+    rec = B.submit(calls, label=str(calls[0].get("name") or "") if isinstance(calls[0], dict) else "")
+    rec = B.wait(rec["id"], timeout_s=float(wait_s or 0))
+    if rec.get("status") in ("done", "partial", "failed"):
+        lines = []
+        for i, it in enumerate(rec.get("items") or [], 1):
+            flag = "✓" if it.get("status") == "done" else "✗"
+            lines.append(f"{i}. {flag} {it.get('name')}（{it.get('ms')}ms）：{str(it.get('output') or '')[:300]}")
+        return f"并行做完（{rec.get('summary')}）：" + chr(10) + chr(10).join(lines)
+    nd = sum(1 for x in (rec.get("items") or []) if x.get("status") == "done")
+    return (f"还在后台跑：{len(rec.get('items') or [])} 件里 {nd} 件好了。任务号 {rec['id']} —— "
+            f"过一会儿用 task_status(task_id=\"{rec['id']}\") 查。")
+
+
+def screen_check(expect) -> str:
+    """此刻屏幕满足 expect 吗？（window / foreground / text / app / changed）"""
+    import laap_dive_verify as V  # noqa: PLC0415
+
+    r = V.check(expect)
+    return ("成立 ✓：" if r.get("ok") else "不成立 ✗：") + str(r.get("why") or "")
+
+
 def task_status(task_id: str = "") -> str:
     """查慢脑任务：不给 id 就列最近几个。"""
     brain = _get_brain()
-    if not brain:
-        return "慢脑没在跑。"
     tid = str(task_id or "").strip()
     if tid:
-        rec = brain.get(tid)
+        rec = brain.get(tid) if brain else None
+        if not rec:   # 也可能是并行批次（pb-...）
+            try:
+                import laap_dive_batch as _B  # noqa: PLC0415
+                rec = _B.get(tid)
+            except Exception:  # noqa: BLE001
+                rec = None
+            if rec:
+                return _batch_text(rec)
         if not rec:
             return f"没有这个任务：{tid}"
         rows = [rec]
+    elif not brain:
+        return "慢脑没在跑。"
     else:
-        rows = brain.list(3)
+        rows = brain.list(3) if brain else []
     if not rows:
+        try:
+            import laap_dive_batch as _B2  # noqa: PLC0415
+            recent = _B2.recent(3)
+            if recent:
+                return chr(10).join(_batch_text(r) for r in recent)
+        except Exception:  # noqa: BLE001
+            pass
         return "慢脑还没接过活。"
     out = []
     for r in rows:
@@ -690,6 +936,59 @@ def task_status(task_id: str = "") -> str:
             line += f"｜{str(r.get('summary'))[:160]}"
         out.append(line)
     return "\n".join(out)
+
+
+# ────────────────────────── 工具工坊：聊天里给我造新工具（2026-12-22）──────────────────────────
+#
+# lorry 要的「聊天 → 开发 → 安装 → 能用」的闭环：
+#   make_tool  慢脑（LaapCoder + 独立验收）在 _state/dive-tools/<name>/ 写 run.py
+#   做完       SlowBrain 收到 done → laap_dive_usertools.on_task_done → tool.json 变 active
+#   下一轮     build_tools() 自动带上它（自造工具），模型当成普通工具调
+#   run_tool   _DISPATCH 里没有 → 交给 usertools.run（子进程跑 run.py，stdout 就是结果）
+
+
+def make_tool(name: str = "", description: str = "", goal: str = "", input_hint: str = "") -> str:
+    """现场开发一个新工具并装好（闭环）：慢脑写代码 → 独立验收 → 自动注册成可调用工具。"""
+    import laap_dive_usertools as UT  # noqa: PLC0415
+
+    nm = UT.safe_name(name)
+    if not nm:
+        return "给工具起个英文小写名（字母数字下划线），比如 weather_today。"
+    g = str(goal or "").strip() or str(description or "").strip()
+    if not g:
+        return "要这个工具干什么？说一句。"
+    brain = _get_brain()
+    if not brain:
+        return "慢脑没在跑，现在造不了。"
+    d = UT.tool_dir(nm)
+    d.mkdir(parents=True, exist_ok=True)
+    goal_lines = [
+        f"在目录 {d} 里新建一个 Python 脚本 run.py（只写 run.py 这一个文件，别改别的目录）。",
+        "运行约定（必须严格遵守）：",
+        "  - 调用方式：python run.py '<一段 JSON>'；JSON 形如 {\"input\": \"用户给的一句话\"}",
+        "  - 脚本把最终答案用 print() 打到标准输出（纯文本，不要 JSON 包裹、不要多余客套）",
+        "  - 只用 Python 标准库（requests、PIL 可用），不要依赖未安装的第三方包",
+        "  - 缺参数/出错时也 print 一句人话说明，退出码尽量为 0",
+        f"工具名：{nm}",
+        f"它能干什么：{description or g}",
+        f"具体要实现的功能：{g}",
+    ]
+    goal_text = chr(10).join(goal_lines)
+    rec = brain.submit("code", goal_text, title=f"造工具 {nm}", meta={"tool": nm})
+    if rec.get("error"):
+        return f"没派出去：{rec['error']}"
+    tid = rec.get("id")
+    UT.begin(nm, description or g, input_hint or "", task_id=str(tid or ""))
+    if rec.get("dup"):
+        return f"这个工具已经在造了（任务 {tid}）。"
+    return (f"已经让慢脑去造工具「{nm}」了（任务 {tid}）。写完它自己验收、通过就自动装好；"
+            f"装好后你直接叫我用「{nm}」就行。现在可以先跟 lorry 说一声。")
+
+
+def my_tools() -> str:
+    """看我自造并装好的工具。"""
+    import laap_dive_usertools as UT  # noqa: PLC0415
+    return UT.as_text()
 
 
 # ────────────────────────── 给模型看的工具表（Seeduplex session.create.tools） ──────────────────────────
@@ -704,7 +1003,8 @@ def _fn(name: str, desc: str, props: dict, required: list[str] | None = None) ->
 
 
 TOOLS: list[dict] = [
-    _fn("web_search", "联网搜索实时信息（天气、新闻、赛事、价格、最新动态）。不确定或需要查的时候用它。",
+    _fn("web_search", "联网搜索实时信息（天气、新闻、赛事、价格、最新动态）。不确定或需要查的时候用它。"
+        "每条结果行末的最后一个｜后面是它的真实链接。要打开/看某条结果，就原样用那条链接，不要自己拼或猜网址。",
         {"query": {"type": "string", "description": "搜索关键词"}}, ["query"]),
     _fn("open_app", "打开电脑上的任何软件：微信、QQ、浏览器、剪映、Steam、记事本、VS Code……说软件名就行。",
         {"app_name": {"type": "string", "description": "软件名（中文名或英文名都行）"}}, ["app_name"]),
@@ -718,12 +1018,37 @@ TOOLS: list[dict] = [
         ["goal"]),
     _fn("task_status", "查慢脑任务的进度/结果（不给 id 就列最近的）。",
         {"task_id": {"type": "string", "description": "任务 id（可省略）"}}),
-    _fn("open_url", "用电脑浏览器打开一个网址。",
+    _fn("run_parallel",
+        "一次同时做几件事（多线程并发）。只对**只读**工具有效（web_search / memory_recall / screen_tokens / see_* / "
+        "browser_read / task_status / laap_tool_search 等）；会动手的（click/type/fast_steps/open_*/browser_*）不能并行。"
+        "8 秒内全做完就当场回结果；没做完给任务号，之后用 task_status 查。",
+        {"calls": {"type": "array", "description": "要并发的一组调用：[{\"name\":\"web_search\",\"args\":{\"query\":\"上海天气\"}}, …]",
+                   "items": {"type": "object", "properties": {"name": {"type": "string"}, "args": {"type": "object"}}}},
+         "wait_s": {"type": "integer", "description": "最多等几秒（默认 8）"}}),
+    _fn("screen_check", "此刻屏幕上是否满足某个事实（便宜，毫秒级）：window/foreground/text/app/changed。",
+        {"expect": {"type": "object", "description": "例 {\"window\":\"记事本\"} 或 {\"text\":\"流浪地球\"}"}}),
+    _fn("open_url", "用电脑浏览器打开一个网址。网址必须是搜到的真实链接或 lorry 给的，不要自己编。",
         {"url": {"type": "string", "description": "完整网址"}}, ["url"]),
     _fn("screen_snapshot", "看当前电脑屏幕的结构化内容：窗口、可点击的按钮/输入框名字与坐标。操作界面前先看。（只看结构；要理解画面用 see_screen）",
         {"mode": {"type": "string", "enum": ["desktop", "web", "fast"], "description": "desktop 桌面元素 / web 浏览器网页 / fast 只要窗口"}}),
     _fn("click", "点击界面元素：优先用 screen_snapshot 里看到的名字 label，也可以给 x,y 坐标。",
         {"label": {"type": "string", "description": "按钮或链接的名字"}, "x": {"type": "integer"}, "y": {"type": "integer"}}),
+    _fn("fast_steps",
+        "一次调用连做多个键鼠动作（点击/打字/按键/等待/滚动），本地直接发、毫秒级。"
+        "要连做两步以上（点一下→输入→回车）就用它；一步一个调用每步都耍回模型绕一圈，很慢。"
+        "click 带 x,y 最稳；只给 label 要走 UIA 找元素（慢几秒）。",
+        {"steps": {"type": "array", "description": "动作数组。例：[{\"do\":\"click\",\"x\":100,\"y\":200},"
+                                                           "{\"do\":\"type\",\"text\":\"你好\"},"
+                                                           "{\"do\":\"key\",\"shortcut\":\"enter\"}]；"
+                                                           "可用 do：click / type / key / wait / move / scroll / focus（带 title 把窗口提前台）",
+                   "items": {"type": "object", "properties": {
+                       "do": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"},
+                       "label": {"type": "string"}, "text": {"type": "string"},
+                       "shortcut": {"type": "string"}, "ms": {"type": "integer"},
+                       "notches": {"type": "integer"}, "button": {"type": "string"},
+                       "double": {"type": "boolean"}}}},
+         "expect": {"type": "object", "description": "可选：做完后要成立的事实（验证用）。可写 window / foreground / text / app / changed 任意组合，例：{window: 记事本} 或 {text: 流浪地球} 或 {changed: true}"},
+         "timeout_s": {"type": "integer", "description": "等 expect 成立的最长秒数（默认 4）"}}),
     _fn("type_text", "往输入框里打字（支持中文）。给了 label 就定位到那个输入框。",
         {"text": {"type": "string"}, "label": {"type": "string"}, "enter": {"type": "boolean", "description": "打完是否回车"}}, ["text"]),
     _fn("press_keys", "按键盘快捷键，如 ctrl+s、alt+tab、win+d、enter、esc。",
@@ -734,6 +1059,15 @@ TOOLS: list[dict] = [
         {"query": {"type": "string", "description": "想回忆什么"}}, ["query"]),
     _fn("memory_save", "把重要的事记进 LAAP 长期记忆（约定、偏好、刚发生的关键事实）。",
         {"content": {"type": "string"}, "importance": {"type": "number", "description": "0-1，默认0.6"}}, ["content"]),
+    _fn("make_tool",
+        "给我造一个新工具并装好（闭环）：你说要个什么工具，慢脑写代码 → 验收 → 自动注册。"
+        "比如「加一个查某个城市天气的工具」。造完下一轮就能直接调这个工具。",
+        {"name": {"type": "string", "description": "工具名，英文小写+下划线，如 crypto_price"},
+         "description": {"type": "string", "description": "这个工具干什么（一句话）"},
+         "goal": {"type": "string", "description": "具体要实现什么（越具体越准）"},
+         "input_hint": {"type": "string", "description": "它的输入是什么（可省）"}},
+        ["name", "description"]),
+    _fn("my_tools", "看看我自造了哪些工具（哪些装好了、哪些在造）。", {}),
 ]
 
 # ────────────────────────── 能力扩展（2026-12-20）──────────────────────────
@@ -752,6 +1086,11 @@ def see_camera(question: str = "") -> str:
 def see_image(path: str, question: str = "") -> str:
     import laap_dive_vision as V  # noqa: PLC0415
     return V.see_image(path, question)
+
+
+def look_here(question: str = "") -> str:
+    import laap_dive_vision as V  # noqa: PLC0415
+    return V.look_here(question)
 
 
 def browser_goto(url: str) -> str:
@@ -848,6 +1187,9 @@ _EX_TOOLS: list[dict] = [
         {"question": {"type": "string", "description": "想问摄像头里什么（可省）"}}),
     _fn("see_image", "看一张本地图片文件的内容。",
         {"path": {"type": "string"}, "question": {"type": "string"}}, ["path"]),
+    _fn("look_here", "视觉指针：只看鼠标此刻正指着的那个东西（小范围放大 + 红准星标出指针），答 lorry 问的关于它的问题。"
+        "他说「看这里 / 这个是什么 / 鼠标指的这个」时用它，比 see_screen 精准也快；不要用拍整屏的 see_screen 代替。",
+        {"question": {"type": "string", "description": "要问什么（可省，默认：鼠标指的这个是什么）"}}),
     _fn("browser_goto", "用受控的浏览器（Playwright）打开网址，能继续在那个页面上点、输入、读。比 open_url 更进一步。",
         {"url": {"type": "string"}}, ["url"]),
     _fn("browser_click", "在受控浏览器里点击元素：给可见文字（如 第一个视频）或 CSS 选择器。",
@@ -881,7 +1223,7 @@ TOOLS.extend(_EX_TOOLS)
 
 # 能力开关：这个工具属于哪个胶囊（不在表里的 = 常开）
 TOOL_CAPABILITY: dict = {
-    "see_screen": "vision", "see_image": "vision",
+    "see_screen": "vision", "see_image": "vision", "look_here": "vision",
     "see_camera": "camera",
     "browser_goto": "browser", "browser_click": "browser", "browser_type": "browser",
     "browser_read": "browser", "browser_look": "browser", "browser_back": "browser", "browser_close": "browser",
@@ -917,6 +1259,12 @@ def build_tools(caps: dict | None = None) -> list[dict]:
         if cap and not caps.get(cap, True):
             continue
         out.append(t)
+    # 工具工坊：别人自造并装好的工具（active 的才出来）——聊天里 make_tool 写好的
+    try:
+        import laap_dive_usertools as _UT  # noqa: PLC0415
+        out.extend(_UT.tool_defs())
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -926,14 +1274,20 @@ _DISPATCH = {
     "open_url": open_url,
     "screen_snapshot": screen_snapshot,
     "click": click,
+    "fast_steps": fast_steps,
     "type_text": type_text,
     "press_keys": press_keys,
     "run_command": run_command,
     "memory_recall": memory_recall,
     "memory_save": memory_save,
+    "make_tool": make_tool,
+    "my_tools": my_tools,
     "delegate_task": delegate_task,
     "task_status": task_status,
+    "run_parallel": run_parallel,
+    "screen_check": screen_check,
     "see_screen": see_screen,
+    "look_here": look_here,
     "see_camera": see_camera,
     "see_image": see_image,
     "browser_goto": browser_goto,
@@ -1191,9 +1545,123 @@ TOOL_CAPABILITY.update({"skill_route": "laap", "skill_read": "laap"})
 _DISPATCH.update({"skill_route": skill_route, "skill_read": skill_read})
 
 
+# ────────────────────────── 代码引擎（常驻 PI RPC 会话）──────────────────────────
+
+def write_code(task: str, dir: str = "", wait_s: int = 4) -> str:
+    """让常驻代码引擎立刻开写（PI RPC 会话，不重启）。返回时它已经在写了。"""
+    try:
+        import laap_dive_code as C  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return f"代码引擎不可用（{type(exc).__name__}: {exc}）"
+    if not C._code_cfg().get("enabled", True):
+        return "代码引擎被关了（设置里打开 code.enabled）。"
+    eng = C.engine()
+    rec = eng.submit(task, where=str(dir or ""))
+    if rec.get("error"):
+        return "代码引擎没开成：" + str(rec["error"])
+    jid = rec["id"]
+    if rec.get("steered"):
+        return f"引擎正在写（{jid}），新方向已经接进同一趟了（没有重新开一单）。"
+    got = eng.wait_first(jid, timeout_s=float(wait_s or 4))
+    head = " ".join((got.get("text") or "").split())[:80]
+    if got.get("state") == "done":
+        return f"写完了（{jid}）：{head or '改完了'}"
+    if got.get("state") == "failed":
+        return f"没写成（{jid}）：{got.get('error') or '原因不明'}"
+    if got.get("state") == "aborted":
+        return f"停了（{jid}）。"
+    if head:
+        return f"引擎已开写（{jid}，{got.get('first_delta_s')}s 出第一句）：{head}…"
+    if got.get("tools"):
+        return f"引擎已开工（{jid}）：已经动手 {got.get('tools')} 步了。"
+    return (f"引擎在起手（{jid}）。它是常驻的 PI 会话，第一句出来会自动推给你；"
+            f"要看进度用 code_status，要它停用 code_stop。")
+
+
+def code_status(task_id: str = "") -> str:
+    """看代码引擎在写什么 / 写成什么样。"""
+    import laap_dive_code as C  # noqa: PLC0415
+    eng = C.engine()
+    names = {"running": "在写", "done": "写完了", "failed": "没写成", "aborted": "停了"}
+    if task_id:
+        j = eng.jobs.get(task_id)
+        if not j:
+            return f"没有这个活：{task_id}"
+        tail = " ".join((j.get("text") or "").split())[-200:]
+        tools = "、".join(dict.fromkeys(str(t.get("name")) for t in (j.get("tools") or []) if t.get("name")))
+        line = (f"{task_id}｜{names.get(j['state'], j['state'])}｜首句 {j.get('first_delta_s')}s"
+                f"｜工具 {tools or '无'}")
+        if tail:
+            line += f"｜{tail}"
+        if j.get("error"):
+            line += f"｜错：{j['error']}"
+        return line
+    s = eng.status()
+    if not s["alive"]:
+        return "代码引擎没在跑（还没开过工）。"
+    if not s["busy"]:
+        return "代码引擎空闲着（常驻进程活着，随时可开工）。"
+    return f"正在写（{s['cur']}）：{s['text'].strip()[-160:] or '刚起手'}"
+
+
+def code_stop() -> str:
+    """让代码引擎立刻停手。"""
+    import laap_dive_code as C  # noqa: PLC0415
+    r = C.engine().abort()
+    if r.get("error"):
+        return str(r["error"])
+    return f"停了（{r.get('id')}）。"
+
+
+def code_tell(text: str) -> str:
+    """给正在写代码的引擎改口 / 追加要求（同一趟，不重开）。"""
+    import laap_dive_code as C  # noqa: PLC0415
+    r = C.engine().steer(text)
+    if r.get("error"):
+        return str(r["error"])
+    return f"跟引擎说了（{r.get('id')}在写）：{str(text)[:80]}"
+
+
+TOOLS.extend([
+    _fn("write_code",
+        "让常驻代码引擎立刻开写（PI 会话常驻，不重启、流式出字、能改口干、能停）。"
+        "lorry 说「写个 xx / 改一下这个脚本 / 帮我写段代码」时用它，不要派 delegate_task —— "
+        "除非那活要跑十分钟以上。返回时引擎已经开写了，末尾会自动通知你做完了。",
+        {"task": {"type": "string", "description": "要写/改什么，说清目标与文件"},
+         "dir": {"type": "string", "description": "在哪个目录里做事（可省，默认代码工作区）"},
+         "wait_s": {"type": "integer", "description": "等首句最多几秒（默认 4）"}},
+        ["task"]),
+    _fn("code_status", "看代码引擎在写什么 / 写成什么样（不给任务号就报当前状态）。",
+        {"task_id": {"type": "string", "description": "任务号 code-xxxxx（可省）"}}),
+    _fn("code_stop", "让代码引擎立刻停手（lorry 说「停」时用）。", {}),
+    _fn("code_tell", "给正在写代码的引擎改口 / 追加要求（同一趟，不重开）。",
+        {"text": {"type": "string", "description": "新方向或补充要求"}}, ["text"]),
+])
+TOOL_CAPABILITY.update({"write_code": "pi", "code_status": "pi", "code_stop": "pi", "code_tell": "pi"})
+_DISPATCH.update({"write_code": write_code, "code_status": code_status,
+                  "code_stop": code_stop, "code_tell": code_tell})
+
+
 def run_tool(name: str, args: dict | None) -> str:
     fn = _DISPATCH.get(name or "")
     if fn is None:
+        # 工具工坊造出来的工具（_state/dive-tools/<name>/run.py）
+        try:
+            import laap_dive_usertools as _UT  # noqa: PLC0415
+            if _UT.get(name):
+                if not _UT.get(name).get("status") == "active":
+                    return _UT.run(name, args)
+                v = None
+                try:
+                    import laap_dive_guard as _G  # noqa: PLC0415
+                    v = _G.evaluate(name, dict(args or {}))
+                except Exception:  # noqa: BLE001
+                    v = None
+                if v and v.get("verdict") == "block":
+                    return "⛔ 没做：" + str(v.get("reason") or "")
+                return _UT.run(name, args)
+        except Exception:  # noqa: BLE001
+            pass
         return f"没有名为「{name}」的工具。可用：{', '.join(_DISPATCH)}"
     a = dict(args or {})
     # 模型偶尔把数字给成字符串，这里对需要 int 的参数做一次宽容转换

@@ -157,7 +157,7 @@ class SlowBrain:
                 return rec
         return None
 
-    def submit(self, kind: str, goal: str, title: str = "", context: str = "") -> Dict[str, Any]:
+    def submit(self, kind: str, goal: str, title: str = "", context: str = "", meta: Dict[str, Any] | None = None) -> Dict[str, Any]:
         """派一件慢活。立刻返回记录（status=queued/running），不等待。"""
         goal = str(goal or "").strip()
         k = str(kind or "").lower()
@@ -179,6 +179,8 @@ class SlowBrain:
                 "status": "queued", "created": _now(), "started": _now(), "finished": 0.0,
                 "summary": "", "error": "", "result": {},
             }
+            if meta:
+                rec["meta"] = dict(meta)          # 例如 {"tool": "名字"} → 做完自动装成工具
             self._tasks[tid] = rec
             self._save(rec)
             threading.Thread(target=self._spawn, args=(tid, context), daemon=True,
@@ -246,6 +248,16 @@ class SlowBrain:
                     "error": str(disk.get("error") or res.get("error") or "")[:400],
                     "result": disk.get("result") if isinstance(disk.get("result"), dict) else {k: v for k, v in res.items() if k not in ("summary", "ok")},
                 })
+                # 工具工坊（2026-12-22）：造工具的任务做完 → 自动激活（building → active）
+                tool = str((rec.get("meta") or {}).get("tool") or "")
+                if tool:
+                    try:
+                        import laap_dive_usertools as _UT  # noqa: PLC0415
+                        note = _UT.on_task_done(tool, bool(rec.get("status") == "done"), str(rec.get("summary") or ""))
+                        if note:
+                            rec["summary"] = (str(rec.get("summary") or "") + " " + note).strip()[:600]
+                    except Exception as exc:  # noqa: BLE001
+                        _log("tool", f"on_task_done 失败：{type(exc).__name__}: {exc}")
                 self._save(rec)
             self._procs.pop(tid, None)
         self._emit(rec)

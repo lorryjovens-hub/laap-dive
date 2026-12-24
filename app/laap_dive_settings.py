@@ -39,7 +39,10 @@ DEFAULTS: Dict[str, Any] = {
     "vision": {"base": "https://api.deepseek.com/v1", "model": "deepseek-flash", "api_key": ""},
     # 语音：engine = auto(云端优先，连不上自动转本地) / cloud(只云端 Seeduplex) / local(只用本机 :8762)
     #       asr_engine = auto(有 SenseVoice 模型就用它，否则 :8762 faster-whisper) / server / sensevoice
-    "voice": {"api_key": "", "engine": "auto", "asr_engine": "auto", "local_barge_in": False, "speculation": True},
+    "voice": {"api_key": "", "engine": "auto", "asr_engine": "auto", "local_barge_in": False, "speculation": True,
+              "realtime_video": True, "video": {"fps": 2, "max_width": 1024, "quality": 70, "threshold": 5.0},
+              # 说话：音色（留空=内置小何 3.0）、风格（STYLES 里的 id）、语速/音量（-50~100，0 是原速原量）
+              "voice_id": "", "style": "default", "speed": 0, "loudness": 0},
     # LAAP 打通总开关（都是可关的——关了就真的不调、不注入、不写记忆）
     "laap": {"bridge": True, "skills": True, "prefs": True},
     # 主动观察（与 laap_dive_proactive.DEFAULTS 同名同义）
@@ -53,13 +56,50 @@ DEFAULTS: Dict[str, Any] = {
                "verify": {"base": "", "model": "", "api_key": ""}},
     # 安全门（laap_dive_guard）：standard=只拦危险动作 / confirm_all=动手前都要点头 / dry_run=只说不做
     "guard": {"mode": "standard", "calm_ms": 300, "repeat_window_s": 8.0, "takeover_pause": True},
+    # 代码引擎（laap_dive_code）：常驻 PI RPC 会话——说话就开写，流式、可改口、可停
+    "code": {"enabled": True, "provider": "deepseek", "model": "deepseek-flash",
+             "api_key": "", "thinking": "low", "work_dir": "", "context_files": False},
 }
 
 _LOCK = threading.Lock()
+
+# ─────────────────────────── 音色表 / 说话风格表 ───────────────────────────
+# 音色 ID 是豆包语音（端到端实时 / TTS）官方音色名，面板里也能自己粘一个。
+VOICES: list[dict] = [
+    {"id": "", "name": "小何 3.0（内置）", "hint": "台湾腔女声，清亮不甜腻"},
+    {"id": "zh_female_vv_jupiter_bigtts", "name": "Vivi 2.0", "hint": "官方主推，活泼"},
+    {"id": "zh_male_yunzhou_jupiter_bigtts", "name": "云舟 2.0", "hint": "男声，稳重"},
+    {"id": "zh_male_xiaotian_jupiter_bigtts", "name": "小天 2.0", "hint": "男声，元气"},
+]
+
+# 风格 = 给 instructions 末尾接一句「怎么说」，不改人格只改语气
+STYLES: list[dict] = [
+    {"id": "default", "name": "默认", "hint": "自然、短，一两句", "prompt": ""},
+    {"id": "gentle", "name": "温柔陪伴", "hint": "更慢、更软，多一点情绪",
+     "prompt": "说话温柔轻一点，先接住他的情绪再给建议，可以稍慢。"},
+    {"id": "sharp", "name": "干练高效", "hint": "短平快，少废话",
+     "prompt": "干活风格：只说结果和下一步，一到两句就完，不寒暄。"},
+    {"id": "playful", "name": "俏皮活泼", "hint": "逗一点，有精神",
+     "prompt": "语气俏皮一点，可以调侃，但有分寸、不啰嗦。"},
+    {"id": "wise", "name": "学术讲解", "hint": "严谨、分点说清",
+     "prompt": "讲知识时严谨、先说结论再给理由，必要时分 2-3 点说清，可以超过四十字。"},
+    {"id": "quiet", "name": "深夜轻声", "hint": "低音量、短句、不吵",
+     "prompt": "夜深了，轻声短句，不吵醒人，不主动展开话题。"},
+]
+
+
+def style_prompt(sid: str) -> str:
+    """风格 id → 要接在 instructions 后面的话（认不出来就给空串）。"""
+    s = str(sid or "default").strip()
+    for x in STYLES:
+        if x["id"] == s:
+            return ("\n[说话风格] " + x["prompt"]) if x["prompt"] else ""
+    return ""
+
 _CACHE: Dict[str, Any] = {"mtime": -1.0, "data": None}
 
 # 设置里敏感字段不进日志、不回显给界面（面板只看「有没有填」）
-_SECRET_FIELDS = {"vision.api_key", "hana.token"}
+_SECRET_FIELDS = {"vision.api_key", "hana.token", "code.api_key"}
 
 
 def _deep_merge(base: Dict[str, Any], over: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -138,8 +178,18 @@ def public_view() -> Dict[str, Any]:
                   "asr_engine": str(vc.get("asr_engine") or "auto"),
                   "local_barge_in": bool(vc.get("local_barge_in")),
                   "speculation": bool(vc.get("speculation", True)),
+                  "realtime_video": bool(vc.get("realtime_video", True)),
+                  "video": dict(vc.get("video") or {}),
+                  "voice_id": str(vc.get("voice_id") or ""),
+                  "style": str(vc.get("style") or "default"),
+                  "speed": int(vc.get("speed") or 0),
+                  "loudness": int(vc.get("loudness") or 0),
+                  "voices": VOICES,
+                  "styles": [{"id": x["id"], "name": x["name"], "hint": x["hint"]} for x in STYLES],
+                  "realtime_available": _rt_available(),
                   "local": {"ok": bool(lv.get("ok")), "asr_loaded": bool(lv.get("asr_loaded")),
                             "tts_loaded": bool(lv.get("tts_loaded")),
+                            "warming": bool(lv.get("warming")),
                             "sensevoice_ready": bool((lv.get("sensevoice") or {}).get("ready"))}},
         "laap": dict(d.get("laap") or {}),
         "proactive": dict(d.get("proactive") or {}),
@@ -149,7 +199,23 @@ def public_view() -> Dict[str, Any]:
         "browser": dict(d.get("browser") or {}),
         "models": _models_public(d),
         "guard": dict(d.get("guard") or {}),
+        "code": _code_public(d),
     }
+
+
+def _code_public(d: Dict[str, Any]) -> Dict[str, Any]:
+    """代码引擎（laap_dive_code）：只回 has_key，不回明文。"""
+    c = d.get("code") or {}
+    try:
+        import laap_dive_code as _C  # noqa: PLC0415
+        has = bool(_C._api_key(_C._code_cfg()))
+        eng = getattr(_C, "_ENGINE", None)
+        st = eng.status() if eng is not None else {"alive": False, "busy": False}
+    except Exception:  # noqa: BLE001
+        has, st = False, {"alive": False, "busy": False}
+    return {"enabled": bool(c.get("enabled", True)), "provider": str(c.get("provider") or "deepseek"),
+            "model": str(c.get("model") or "deepseek-flash"), "thinking": str(c.get("thinking") or "low"),
+            "has_key": has, "alive": bool(st.get("alive")), "busy": bool(st.get("busy"))}
 
 
 def _models_public(d: Dict[str, Any]) -> Dict[str, Any]:
@@ -180,6 +246,18 @@ def effective_vision_key() -> str:
         return str(d.get("DEEPSEEK_API_KEY") or "").strip()
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _rt_available() -> bool:
+    """Seed-Realtime（带眼睛）现在能不能用：设置开着，且没刚被 403 挡回去（跨进程的 block 文件）。"""
+    try:
+        import laap_dive_video as V  # noqa: PLC0415
+        if not V.realtime_enabled():
+            return False
+        until, _ = V.rt_block()
+        return time.time() >= until
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def effective_voice_key() -> str:

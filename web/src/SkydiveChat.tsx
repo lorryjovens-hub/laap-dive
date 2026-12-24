@@ -25,6 +25,7 @@ import {
 } from "react";
 import { createDottedOrb, type DottedOrb } from "./skydiveOrb";
 import { createDivePlayer, createDiveCapture } from "./diveAudio";
+import { playSfx, type SfxName } from "./diveSfx";
 import "./skydive-chat.css";
 
 export type SkydiveChatState = "idle" | "listening" | "thinking" | "speaking";
@@ -49,6 +50,17 @@ const CAP_ITEMS: Array<{ key: string; label: string; hint: string }> = [
   { key: "image", label: "生图", hint: "Pollinations 免费图" },
   { key: "video", label: "生视频", hint: "要有可用的视频 provider" },
   { key: "hana", label: "Hana 会话", hint: "问 Hana 里那个完整的 aris" },
+  { key: "pi", label: "代码引擎", hint: "写代码/脚本/小工具，交给常驻 PI" },
+  { key: "proactive", label: "主动观察", hint: "盯着屏幕，该说话时说一句" },
+];
+
+/** 多模态模型渠道：点一下就把 base/model 填好，「去申请」用系统浏览器打开申请页。 */
+const VISION_PROVIDERS: Array<{ name: string; base: string; model: string; apply: string; hint: string }> = [
+  { name: "DeepSeek", base: "https://api.deepseek.com/v1", model: "deepseek-flash", apply: "https://platform.deepseek.com/api_keys", hint: "现在用的就是这个" },
+  { name: "火山方舟", base: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-seed-1-6-vision", apply: "https://console.volcengine.com/ark", hint: "豆包多模态，国内快" },
+  { name: "硅基流动", base: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-VL-72B-Instruct", apply: "https://cloud.siliconflow.cn/account/ak", hint: "开源视觉模型多" },
+  { name: "智谱", base: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4v-flash", apply: "https://open.bigmodel.cn/usercenter/apikeys", hint: "glm-4v-flash 免费额度" },
+  { name: "OpenRouter", base: "https://openrouter.ai/api/v1", model: "google/gemini-2.5-flash", apply: "https://openrouter.ai/keys", hint: "一家通吃多家模型" },
 ];
 
 export const SKYDIVE_CHAT_THEME: Record<SkydiveChatState, { label: string; en: string; tint: string }> = {
@@ -146,6 +158,8 @@ const SOURCE_LABEL: Record<string, string> = {
   vault: "旧记",
   screen: "屏幕",
   system: "系统",
+  task: "任务",
+  lumen: "客户端",
 };
 type CalDayInfo = { count: number; preview?: string; sources?: Record<string, number> };
 type CalItem = { id: string; time?: string; role: string; text: string; source?: string };
@@ -213,9 +227,34 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     }
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** 音效开关（点击 / 回应铃音）：localStorage skc_sfx !== "0" 默认开 */
+  const [sfxOn, setSfxOn] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("skc_sfx") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const sfx = useCallback(
+    (n: SfxName) => {
+      if (sfxOn) playSfx(n);
+    },
+    [sfxOn],
+  );
+
+  // 来了新的 Aris 消息 → 一声叮咚（打字回复、语音转写、慢脑完成、主动说话都走这条）
+  const prevMsgCount = useRef(messages.length);
+  useEffect(() => {
+    const n = messages.length;
+    if (n > prevMsgCount.current) {
+      const last = messages[n - 1];
+      if (last && last.role === "aris") sfx("receive");
+    }
+    prevMsgCount.current = n;
+  }, [messages, sfx]);
   const [cfgMeta, setCfgMeta] = useState<{
     vision?: { has_key?: boolean };
-    voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } };
+    voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; warming?: boolean; sensevoice_ready?: boolean } };
     laap?: Record<string, boolean>;
     proactive?: Record<string, unknown>;
     models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
@@ -234,6 +273,18 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [localBargeIn, setLocalBargeIn] = useState(false);
   /** 推测门：半句静音就开始转写+想回答，真静够才放行（pipecat SpeculationGate） */
   const [specOn, setSpecOn] = useState(true);
+  // 实时视频（豆包 Seed-Realtime 1.3.0.0）：屏幕帧进语音会话（≤2fps、变帧才发）
+  const [rtVideo, setRtVideo] = useState(true);
+  const [rtFps, setRtFps] = useState("2");
+  const [rtWidth, setRtWidth] = useState("1024");
+  const [rtQuality, setRtQuality] = useState("70");
+  const [rtOk, setRtOk] = useState(true);
+  const [voiceId, setVoiceId] = useState("");
+  const [voiceStyle, setVoiceStyle] = useState("default");
+  const [voiceSpeed, setVoiceSpeed] = useState("0");
+  const [voiceLoud, setVoiceLoud] = useState("0");
+  const [voices, setVoices] = useState<Array<{ id: string; name: string; hint: string }>>([]);
+  const [styles, setStyles] = useState<Array<{ id: string; name: string; hint: string }>>([]);
   const [laapDraft, setLaapDraft] = useState<{ bridge: boolean; skills: boolean; prefs: boolean }>({ bridge: true, skills: true, prefs: true });
   const [proDraft, setProDraft] = useState<{ enabled: boolean; deep: boolean; judge: boolean }>({ enabled: true, deep: false, judge: true });
   const [capDraft, setCapDraft] = useState<Record<string, boolean>>({});
@@ -248,6 +299,12 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   // 安全门（laap_dive_guard）：standard / confirm_all / dry_run
   const [guardMode, setGuardMode] = useState("standard");
   const [calmMs, setCalmMs] = useState("300");
+  // 代码引擎（laap_dive_code）：常驻 PI RPC 会话，说话就开写
+  const [codeOn, setCodeOn] = useState(true);
+  const [codeProv, setCodeProv] = useState("deepseek");
+  const [codeModel, setCodeModel] = useState("deepseek-flash");
+  const [codeKey, setCodeKey] = useState("");
+  const [codeMeta, setCodeMeta] = useState<{ has_key?: boolean; alive?: boolean; busy?: boolean }>({});
   const [cfgMsg, setCfgMsg] = useState("");
   const [cfgSaving, setCfgSaving] = useState(false);
   // 透明窗口（pywebview 悬浮球）里 backdrop-filter 会把背后没内容的地方渲成一块白（WebView2 的透明背景
@@ -365,18 +422,22 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const timers = useRef<number[]>([]);
 
   // 桌面窗口（pywebview）：拖动 + 展开/收起时改窗口大小。浏览器里 window.pywebview 不存在，这里全部空转。
-  type PwApi = { drag_move?: (dx: number, dy: number) => void; drag_end?: () => void; set_panel?: (open: boolean) => void; quit?: () => void };
+  type PwApi = { drag_move?: (dx: number, dy: number) => void; drag_end?: () => void; set_panel?: (open: boolean, wide?: boolean) => void; quit?: () => void };
   const pwApi = () => (window as unknown as { pywebview?: { api?: PwApi } }).pywebview?.api;
   const dragRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const dragSuppressClick = useRef(false);
 
+  /* 窗口要不要摊开：聊天面板 / 设置页 / 日历 任何一个开着都要够大。
+     原先只跟 open 走 —— 球收起（220×220）时右键开设置，面板会被 100vh 压成一条 27px 的
+     黑条，球也被 flex 压扁（实测 max-height = 220-214 = 6px）。 */
+  const wantBig = open || settingsOpen || calOpen;
   useEffect(() => {
     try {
-      pwApi()?.set_panel?.(open);
+      pwApi()?.set_panel?.(wantBig, settingsOpen);
     } catch {
       /* not in pywebview */
     }
-  }, [open]);
+  }, [wantBig, settingsOpen]);
 
   useEffect(() => {
     stateRef.current = state;
@@ -933,6 +994,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       const text = raw.trim();
       if (!text) return;
       setValue("");
+      sfx("send");
       const uid = nextId("you");
       setMessages((prev) => [...prev, { id: uid, role: "you", text }]);
       setState("thinking");
@@ -956,7 +1018,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         setState(micOnRef.current ? "listening" : "idle");
       }
     },
-    [onSend],
+    [onSend, sfx],
   );
 
   useEffect(
@@ -971,7 +1033,23 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     void send(value);
   };
 
-  /* ───────────────── 右键设置页 ───────────────── */
+  /* ────── 设置页里的「去申请」：请控制口用系统浏览器打开申请页 ── */
+  const openExt = useCallback(
+    (url: string) => {
+      try {
+        void fetch(controlUrl + "/open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+        }).catch(() => {});
+      } catch {
+        /* ignore */
+      }
+    },
+    [controlUrl],
+  );
+
+  /* ───────────────── 右键设置页 ──────────────── */
   const openSettings = useCallback(async () => {
     setSettingsOpen(true);
     setCfgMsg("");
@@ -984,13 +1062,19 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       const d = (await r.json()) as {
         capabilities?: Record<string, boolean>;
         vision?: { base?: string; model?: string; has_key?: boolean };
-        voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } };
+        voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; warming?: boolean; sensevoice_ready?: boolean } };
         laap?: Record<string, boolean>;
         proactive?: Record<string, unknown>;
         models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
         guard?: { mode?: string; calm_ms?: number };
+        code?: { enabled?: boolean; provider?: string; model?: string; has_key?: boolean; alive?: boolean; busy?: boolean };
       };
       setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive, models: d.models });
+      setCodeOn(d.code?.enabled !== false);
+      setCodeProv(String(d.code?.provider || "deepseek"));
+      setCodeModel(String(d.code?.model || "deepseek-flash"));
+      setCodeMeta({ has_key: d.code?.has_key, alive: d.code?.alive, busy: d.code?.busy });
+      setCodeKey("");
       setBrainBase(d.models?.brain?.base || "");
       setBrainModel(d.models?.brain?.model || "");
       setBrainKey("");
@@ -1001,6 +1085,23 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       setAsrEngine(String(d.voice?.asr_engine || "auto"));
       setLocalBargeIn(Boolean(d.voice?.local_barge_in));
       setSpecOn(d.voice?.speculation !== false);
+      const vd = d.voice as unknown as { realtime_video?: boolean; video?: Record<string, number>; realtime_available?: boolean } | undefined;
+      setRtVideo(vd?.realtime_video !== false);
+      setRtFps(String(vd?.video?.fps ?? 2));
+      setRtWidth(String(vd?.video?.max_width ?? 1024));
+      setRtQuality(String(vd?.video?.quality ?? 70));
+      setRtOk(vd?.realtime_available !== false);
+      const vv = d.voice as unknown as {
+        voice_id?: string; style?: string; speed?: number; loudness?: number;
+        voices?: Array<{ id: string; name: string; hint: string }>;
+        styles?: Array<{ id: string; name: string; hint: string }>;
+      } | undefined;
+      setVoiceId(String(vv?.voice_id || ""));
+      setVoiceStyle(String(vv?.style || "default"));
+      setVoiceSpeed(String(vv?.speed ?? 0));
+      setVoiceLoud(String(vv?.loudness ?? 0));
+      setVoices(vv?.voices || []);
+      setStyles(vv?.styles || []);
       setLaapDraft({ bridge: d.laap?.bridge !== false, skills: d.laap?.skills !== false, prefs: d.laap?.prefs !== false });
       setProDraft({ enabled: d.proactive?.enabled !== false, deep: Boolean(d.proactive?.deep), judge: d.proactive?.judge !== false });
       setVisionBase(d.vision?.base || "");
@@ -1018,12 +1119,20 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     const patch: Record<string, unknown> = {
       capabilities: capDraft,
       vision: { base: visionBase.trim(), model: visionModel.trim() },
-      voice: { engine: voiceEngine, asr_engine: asrEngine, local_barge_in: localBargeIn, speculation: specOn },
+      voice: { engine: voiceEngine, asr_engine: asrEngine, local_barge_in: localBargeIn, speculation: specOn,
+               realtime_video: rtVideo, voice_id: voiceId.trim(), style: voiceStyle,
+               speed: Math.max(-50, Math.min(100, Number(voiceSpeed) || 0)),
+               loudness: Math.max(-50, Math.min(100, Number(voiceLoud) || 0)),
+               video: { fps: Math.max(1, Math.min(2, Number(rtFps) || 2)),
+                        max_width: Math.max(320, Math.min(1920, Number(rtWidth) || 1024)),
+                        quality: Math.max(40, Math.min(90, Number(rtQuality) || 70)) } },
       laap: { ...laapDraft },
       proactive: { ...proDraft },
       models: { brain: { base: brainBase.trim(), model: brainModel.trim() } },
       guard: { mode: guardMode, calm_ms: Math.max(0, Math.min(3000, Number(calmMs) || 0)) },
+      code: { enabled: codeOn, provider: codeProv.trim() || "deepseek", model: codeModel.trim() || "deepseek-flash" },
     };
+    if (codeKey.trim()) (patch.code as Record<string, unknown>).api_key = codeKey.trim();
     if (brainKey.trim()) (patch.models as Record<string, Record<string, string>>).brain.api_key = brainKey.trim();
     if (visionKey.trim()) (patch.vision as Record<string, string>).api_key = visionKey.trim();
     if (voiceKey.trim()) (patch.voice as Record<string, unknown>).api_key = voiceKey.trim();
@@ -1034,10 +1143,12 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      const d = (await r.json()) as { ok?: boolean; error?: string; capabilities?: Record<string, boolean>; vision?: { has_key?: boolean }; voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; sensevoice_ready?: boolean } }; laap?: Record<string, boolean>; proactive?: Record<string, unknown> };
+      const d = (await r.json()) as { ok?: boolean; error?: string; capabilities?: Record<string, boolean>; vision?: { has_key?: boolean }; voice?: { has_key?: boolean; engine?: string; asr_engine?: string; local_barge_in?: boolean; speculation?: boolean; local?: { ok?: boolean; asr_loaded?: boolean; tts_loaded?: boolean; warming?: boolean; sensevoice_ready?: boolean } }; laap?: Record<string, boolean>; proactive?: Record<string, unknown>; code?: { has_key?: boolean; alive?: boolean; busy?: boolean } };
       if (!d.ok) throw new Error(d.error || "保存失败");
       setCapDraft({ ...(d.capabilities || capDraft) });
       setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive });
+      if (d.code) setCodeMeta({ has_key: d.code.has_key, alive: d.code.alive, busy: d.code.busy });
+      setCodeKey("");
       setVisionKey("");
       setVoiceKey("");
       setBrainKey("");
@@ -1052,7 +1163,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     } finally {
       setCfgSaving(false);
     }
-  }, [asrEngine, brainBase, brainKey, brainModel, calmMs, capDraft, controlUrl, diveUrl, guardMode, laapDraft, localBargeIn, proDraft, specOn, visionBase, visionKey, visionModel, voiceEngine, voiceKey, wsUrl]);
+  }, [asrEngine, brainBase, brainKey, brainModel, calmMs, capDraft, codeKey, codeModel, codeOn, codeProv, controlUrl, diveUrl, guardMode, laapDraft, localBargeIn, proDraft, rtFps, rtQuality, rtVideo, rtWidth, specOn, visionBase, visionKey, visionModel, voiceEngine, voiceKey, voiceId, voiceLoud, voiceSpeed, voiceStyle, wsUrl]);
 
   /* ───────────────── 渲染 ───────────────── */
   const theme = SKYDIVE_CHAT_THEME[state];
@@ -1078,9 +1189,12 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       data-skc-mode={wsUrl ? "dive" : "turn"}
       data-skc-surface={windowSurface ? "window" : undefined}
       data-skc-calopen={calOpen ? "" : undefined}
+      data-skc-settingsopen={settingsOpen ? "" : undefined}
       style={style}
     >
-      {open && (
+      {/* 设置开着时把聊天面板收起来：两个面板同宽同位，一齐渲染会让栈高 > 窗口高
+          （实测 root 高 918 > 700 → 整个栈顶跑到 -304，设置页标题被顶出窗外） */}
+      {open && !settingsOpen && (
         <section className="skc-panel" role="dialog" aria-label="和 Aris 对话">
           <header className="skc-head">
             <div className="skc-who">
@@ -1279,7 +1393,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
               ×
             </button>
           </header>
-          <img className="skc-set-logo" src="./laap-logo-card.png" alt="LAAP" draggable={false} />
+          <img className="skc-set-logo" src="./laap-logo-clean.png" alt="LAAP" draggable={false} />
           <div className="skc-set-body">
             <label className="skc-set-row">
               <span>网关地址</span>
@@ -1313,6 +1427,79 @@ export default function SkydiveChat(props: SkydiveChatProps) {
                 );
               })}
             </div>
+            <div className="skc-set-sub">音效</div>
+            <div className="skc-seg" role="radiogroup" aria-label="音效" data-seg="sfx">
+              {[
+                { k: true, label: "开" },
+                { k: false, label: "关" },
+              ].map((o) => (
+                <button
+                  key={String(o.k)}
+                  type="button"
+                  role="radio"
+                  aria-checked={sfxOn === o.k}
+                  className="skc-segbtn"
+                  data-sfx={o.k ? "on" : "off"}
+                  data-on={sfxOn === o.k ? "" : undefined}
+                  onClick={() => {
+                    setSfxOn(o.k);
+                    try {
+                      window.localStorage.setItem("skc_sfx", o.k ? "1" : "0");
+                    } catch {
+                      /* ignore */
+                    }
+                    if (o.k) playSfx("tap");
+                  }}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <div className="skc-set-sub">语音风格</div>
+            <div className="skc-chips" role="radiogroup" aria-label="说话风格">
+              {(styles.length ? styles : [{ id: "default", name: "默认", hint: "自然、短" }]).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={voiceStyle === s.id}
+                  className="skc-chip"
+                  data-on={voiceStyle === s.id ? "" : undefined}
+                  title={s.hint}
+                  onClick={() => setVoiceStyle(s.id)}
+                >
+                  {s.name}
+                </button>
+              ))}
+            </div>
+            <div className="skc-chips" role="radiogroup" aria-label="音色">
+              {(voices.length ? voices : [{ id: "", name: "小何 3.0（内置）", hint: "台湾腔女声" }]).map((v) => (
+                <button
+                  key={v.id || "default"}
+                  type="button"
+                  role="radio"
+                  aria-checked={voiceId === v.id}
+                  className="skc-chip"
+                  data-on={voiceId === v.id ? "" : undefined}
+                  title={v.hint}
+                  onClick={() => setVoiceId(v.id)}
+                >
+                  {v.name}
+                </button>
+              ))}
+            </div>
+            <label className="skc-set-row">
+              <span>音色 ID</span>
+              <input className="skc-set-in" data-set="voice-id" value={voiceId} placeholder="留空 = 小何 3.0（也可粘官方音色名）" onChange={(e) => setVoiceId(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>语速</span>
+              <input className="skc-set-in skc-range" data-set="voice-speed" type="range" min={-50} max={100} step={5} value={voiceSpeed} onChange={(e) => setVoiceSpeed(e.target.value)} />
+            </label>
+            <label className="skc-set-row">
+              <span>音量</span>
+              <input className="skc-set-in skc-range" data-set="voice-loud" type="range" min={-50} max={100} step={5} value={voiceLoud} onChange={(e) => setVoiceLoud(e.target.value)} />
+            </label>
             <div className="skc-set-sub">语音引擎</div>
             <div className="skc-seg" role="radiogroup" aria-label="语音引擎" data-seg="voice-engine">
               {[
@@ -1335,6 +1522,40 @@ export default function SkydiveChat(props: SkydiveChatProps) {
                 </button>
               ))}
             </div>
+            <div className="skc-set-sub">实时视频（Seed-Realtime · 带眼睛）</div>
+            <div className="skc-set-hint" data-rt={rtOk ? "ok" : "blocked"}>
+              {rtOk
+                ? "屏幕帧（≤2fps，画面变了才发）进同一条语音会话；眼睛就在模型里"
+                : "未开通 / 被拒（45000030）：现在自动退回纯语音 Seeduplex；去豆包控制台开通「端到端实时音视频通话」后重启网关即生效"}
+            </div>
+            <div className="skc-seg" role="radiogroup" aria-label="实时视频开关" data-seg="rt-video">
+              {[{ k: true, label: "开" }, { k: false, label: "关" }].map((o) => (
+                <button
+                  key={String(o.k)}
+                  type="button"
+                  role="radio"
+                  aria-checked={rtVideo === o.k}
+                  className="skc-segbtn"
+                  data-rt-video={o.k ? "1" : "0"}
+                  data-on={rtVideo === o.k ? "" : undefined}
+                  onClick={() => setRtVideo(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <label className="skc-set-row">
+              <span>帧率（≤ 2）</span>
+              <input className="skc-set-in" data-set="rt-fps" value={rtFps} onChange={(e) => setRtFps(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>最大宽 px</span>
+              <input className="skc-set-in" data-set="rt-width" value={rtWidth} onChange={(e) => setRtWidth(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>JPEG 质量</span>
+              <input className="skc-set-in" data-set="rt-quality" value={rtQuality} onChange={(e) => setRtQuality(e.target.value)} spellCheck={false} />
+            </label>
             <div className="skc-set-sub">转写引擎</div>
             <div className="skc-seg" role="radiogroup" aria-label="转写引擎" data-seg="asr-engine">
               {[
@@ -1364,7 +1585,9 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             </div>
             <div className="skc-set-hint" data-local-voice={cfgMeta?.voice?.local?.ok ? "ok" : "off"}>
               {cfgMeta?.voice?.local?.ok
-                ? `本机语音在线（ASR${cfgMeta.voice.local.asr_loaded ? "✓" : "✗"} · TTS${cfgMeta.voice.local.tts_loaded ? "✓" : "✗"}）`
+                ? cfgMeta.voice.local.warming
+                  ? "本机语音预热中（端口已开 · 模型后台加载，说第一句会在加载锁上等，不用重启）"
+                  : `本机语音在线（ASR${cfgMeta.voice.local.asr_loaded ? "✓" : "✗"} · TTS${cfgMeta.voice.local.tts_loaded ? "✓" : "✗"}）`
                 : "本机语音服务不在（127.0.0.1:8762）—— 本地兑底用不了"}
             </div>
             <div className="skc-set-sub">麦克风</div>
@@ -1492,6 +1715,27 @@ export default function SkydiveChat(props: SkydiveChatProps) {
               />
             </label>
             <div className="skc-set-sub">视觉模型</div>
+            <div className="skc-chips" role="group" aria-label="多模态模型渠道">
+              {VISION_PROVIDERS.map((p) => (
+                <span key={p.name} className="skc-prov">
+                  <button
+                    type="button"
+                    className="skc-chip"
+                    data-on={visionBase === p.base && visionModel === p.model ? "" : undefined}
+                    title={p.hint}
+                    onClick={() => {
+                      setVisionBase(p.base);
+                      setVisionModel(p.model);
+                    }}
+                  >
+                    {p.name}
+                  </button>
+                  <button type="button" className="skc-link" onClick={() => openExt(p.apply)} title={`用浏览器打开 ${p.name} 申请页`}>
+                    去申请 ↗
+                  </button>
+                </span>
+              ))}
+            </div>
             <label className="skc-set-row">
               <span>API 地址</span>
               <input className="skc-set-in" data-set="vbase" value={visionBase} onChange={(e) => setVisionBase(e.target.value)} spellCheck={false} />
@@ -1556,6 +1800,39 @@ export default function SkydiveChat(props: SkydiveChatProps) {
               <span>动手前静一静 ms</span>
               <input className="skc-set-in" data-set="calm" value={calmMs} onChange={(e) => setCalmMs(e.target.value)} spellCheck={false} />
             </label>
+            <div className="skc-set-sub">代码引擎（PI）</div>
+            <div className="skc-set-hint" data-code-state={codeMeta.alive ? (codeMeta.busy ? "busy" : "idle") : "off"}>
+              {codeMeta.alive ? (codeMeta.busy ? "已预热 · 正在写" : "已预热 · 空闲") : "未起（第一句会稍慢）"}
+              {codeMeta.has_key === false ? " · 还缺 API Key" : ""}
+            </div>
+            <div className="skc-seg" role="radiogroup" aria-label="代码引擎开关" data-seg="code-on">
+              {[{ k: true, label: "开" }, { k: false, label: "关" }].map((o) => (
+                <button
+                  key={String(o.k)}
+                  type="button"
+                  role="radio"
+                  aria-checked={codeOn === o.k}
+                  className="skc-segbtn"
+                  data-code-on={o.k ? "1" : "0"}
+                  data-on={codeOn === o.k ? "" : undefined}
+                  onClick={() => setCodeOn(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <label className="skc-set-row">
+              <span>提供方</span>
+              <input className="skc-set-in" data-set="code-prov" value={codeProv} placeholder="deepseek" onChange={(e) => setCodeProv(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>模型</span>
+              <input className="skc-set-in" data-set="code-model" value={codeModel} placeholder="deepseek-flash" onChange={(e) => setCodeModel(e.target.value)} spellCheck={false} />
+            </label>
+            <label className="skc-set-row">
+              <span>API Key</span>
+              <input className="skc-set-in" data-set="code-key" type="password" value={codeKey} placeholder={codeMeta.has_key ? "已保存（不改就留空）" : "不填就用视觉那份 deepseek key"} onChange={(e) => setCodeKey(e.target.value)} spellCheck={false} />
+            </label>
           </div>
           <footer className="skc-set-foot">
             <button type="button" className="skc-set-save" onClick={() => void saveSettings()} disabled={cfgSaving}>
@@ -1589,14 +1866,23 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             return;
           }
           toggle();
+          sfx(open ? "close" : "open");
         }}
         onContextMenu={(e) => {
           e.preventDefault();
+          sfx("tap");
           void openSettings();
         }}
         onPointerDown={(e) => {
           if (!pwApi()?.drag_move) return;
           dragRef.current = { x: e.screenX, y: e.screenY, moved: false };
+          // 抓住指针：拖快时鼠标会瞬间跑到球外面，不 capture 就收不到 pointermove，
+          // 表现为「扯一下跟不上鼠标、一跳一跳」。
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            /* 老内核没有 */
+          }
         }}
         onPointerMove={(e) => {
           const d = dragRef.current;
@@ -1624,6 +1910,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         aria-expanded={open}
         title={lastRole === "aris" ? "Aris（右键设置）" : "LAAP-dive（右键设置）"}
       >
+        <span className="skc-bed" aria-hidden="true" />
         <span className="skc-halo" aria-hidden="true" />
         <canvas className="skc-canvas" ref={canvasRef} aria-hidden="true" />
         <span className="skc-tag" aria-hidden="true">

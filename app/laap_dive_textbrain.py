@@ -22,6 +22,14 @@ import requests
 import laap_dive_chatlog as CL
 import laap_dive_settings as S
 
+# 同一轮里可以并发跑的只读工具（有副作用的绝不入内：并发点两下会打架）
+_PARALLEL_OK = {
+    "web_search", "memory_recall", "screen_tokens", "screen_snapshot", "screen_annotate",
+    "see_screen", "see_camera", "see_image", "browser_read", "browser_look",
+    "task_status", "list_recipes", "laap_tool_search", "skill_route", "skill_read",
+    "search_skills", "read_skill", "google_search", "web_fetch", "recall",
+}
+
 MAX_ROUNDS = 6
 TIMEOUT = 60
 BUDGET_S = 50.0       # 一轮打字对话的总预算（超了就直接用「不再调工具」收尾）
@@ -32,10 +40,10 @@ TEXT_PERSONA = (
     "在用文字聊天（可能是桌面悬浮球里打的字，也可能是主动说话）。"
     "用中文，简洁、自然、有判断力；一般两三句，要展开时才展开。不要念 markdown 表格、不要表情符号。"
     "你有工具：web_search 联网、open_app/open_url 打开东西、screen_snapshot 看屏幕元素、see_screen 看屏幕画面、"
-    "click/type_text/press_keys/run_command 操作电脑、memory_recall/memory_save 读写 LAAP 长期记忆、"
+    "click/type_text/press_keys/fast_steps/run_command 操作电脑（要连做几步就用 fast_steps 一次做完，不要一步一个调用；点击优先用截图里看到的坐标；往哪个窗口打字前，fast_steps 的第一步先 focus 到那个窗口（do=focus, title=窗口标题）把它提到前台，否则字会打到别处）、memory_recall/memory_save 读写 LAAP 长期记忆、"
     "generate_image 生图、remember_recipe/run_recipe 记与跑常用任务、delegate_task 把长活交给慢脑、"
     "screen_tokens 把当前屏幕编成紧凑文本、screen_annotate 给屏幕画标注框。"
-    "需要时就直接调，不知道的不要编。能用常识或一两句话答的，就不要为了答一句话去调工具。"
+    "要同时查几件事就用 run_parallel（只读工具能并行）；动作做完可以用 fast_steps 的 expect 或 screen_check 核实成没成。需要时就直接调，不知道的不要编。能用常识或一两句话答的，就不要为了答一句话去调工具。"
     "答完如果 lorry 可能要接着问，就一句话抛个顺手的下一步。"
 )
 
@@ -125,6 +133,21 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
                     "ms": int((time.time() - t0) * 1000), "model": "quick"}
     except Exception:  # noqa: BLE001
         pass
+    # 学过的技能（自动归纳出来的配方）：一句话命中就照模板重放——不问模型、毫秒级
+    try:
+        import laap_dive_skills as _SK  # noqa: PLC0415
+        _hit = _SK.try_apply(q)
+        if _hit:
+            _r = str(_hit.get("reply") or "")
+            if record:
+                try:
+                    CL.record_turn(q, _r, source="typed", session="dive")
+                except Exception:  # noqa: BLE001
+                    pass
+            return {"ok": True, "reply": _r, "tools": _hit.get("tools") or [],
+                    "ms": int((time.time() - t0) * 1000), "model": "skill"}
+    except Exception:  # noqa: BLE001
+        pass
     cands = _cfgs()
     if not cands:
         return {"ok": False, "reply": "没有一个模型路线可用（设置里没填 key，本机 Ollama 也没起），我这边文字脑起不来。",
@@ -141,6 +164,13 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
     ctx = _context_line()
     if ctx:
         msgs.append({"role": "system", "content": ctx})
+    # 短期记忆：最近说过的话 + 最近的任务结果（同一本对话账本；不然「刚才那两件做成了吗」它真不知道）
+    try:
+        _rb = _recent_block()
+        if _rb:
+            msgs.append({"role": "system", "content": _rb})
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import laap_dive_prefs as PF  # noqa: PLC0415
         prof = PF.profile_text() if _laap_on("prefs") else ""
@@ -154,9 +184,10 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
     msgs.append({"role": "user", "content": q[:2000]})
 
     used: List[str] = []
+    traj: List[Dict[str, Any]] = []
     reply = ""
     err = ""
-    pool = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="dive-tool")
+    pool = _cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="dive-tool")
 
     def _call(body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """按候选链往下试：这个模型不在/余额不够/连不上 → 换下一个。"""
@@ -200,6 +231,7 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
             calls = m.get("tool_calls") or []
             if calls:
                 msgs.append({"role": "assistant", "content": m.get("content") or "", "tool_calls": calls})
+                parsed = []
                 for c in calls:
                     fn = (c.get("function") or {})
                     name = str(fn.get("name") or "")
@@ -208,18 +240,48 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
                         args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                     except Exception:  # noqa: BLE001
                         args = {}
-                    used.append(name)
-                    if time.time() > deadline:
-                        out = "（这轮时间用完，工具没跑）"
-                    else:
-                        try:
-                            out = pool.submit(DT.run_tool, name, args if isinstance(args, dict) else {}).result(timeout=TOOL_TIMEOUT)
-                        except _cf.TimeoutError:
-                            out = f"工具 {name} 趗过 {int(TOOL_TIMEOUT)} 秒还没回，先不1等了。"
-                        except Exception as exc:  # noqa: BLE001
-                            out = f"工具出错：{type(exc).__name__}: {exc}"
+                    if not isinstance(args, dict):
+                        args = {}
+                    parsed.append((c, name, args))
+
+                def _emit(c, name, out):
                     msgs.append({"role": "tool", "tool_call_id": c.get("id") or name,
                                  "content": str(out or "").strip()[:1500]})
+
+                # 同一轮多个调用：互不相干的只读工具 **并发** 跑（一次同时做几件事）；
+                # 有动手的（点/打/开/跑命令）就顺序来 —— 并发点两下会打架。
+                try:
+                    for _c, _n, _a in parsed:
+                        traj.append({"name": _n, "args": _a})
+                except Exception:  # noqa: BLE001
+                    pass
+                can_parallel = (len(parsed) >= 2 and all(n in _PARALLEL_OK for _, n, _ in parsed)
+                                and time.time() < deadline)
+                if can_parallel:
+                    for c, name, _a in parsed:
+                        used.append(name)
+                    futs = [(c, name, pool.submit(DT.run_tool, name, args)) for c, name, args in parsed]
+                    for c, name, fut in futs:
+                        try:
+                            out = fut.result(timeout=TOOL_TIMEOUT)
+                        except _cf.TimeoutError:
+                            out = f"工具 {name} 超过 {int(TOOL_TIMEOUT)} 秒还没回，先不等了。"
+                        except Exception as exc:  # noqa: BLE001
+                            out = f"工具出错：{type(exc).__name__}: {exc}"
+                        _emit(c, name, out)
+                else:
+                    for c, name, args in parsed:
+                        used.append(name)
+                        if time.time() > deadline:
+                            out = "（这轮时间用完，工具没跑）"
+                        else:
+                            try:
+                                out = pool.submit(DT.run_tool, name, args).result(timeout=TOOL_TIMEOUT)
+                            except _cf.TimeoutError:
+                                out = f"工具 {name} 超过 {int(TOOL_TIMEOUT)} 秒还没回，先不等了。"
+                            except Exception as exc:  # noqa: BLE001
+                                out = f"工具出错：{type(exc).__name__}: {exc}"
+                        _emit(c, name, out)
                 continue
             reply = str(m.get("content") or "").strip()
             break
@@ -236,6 +298,13 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
     if failed:
         reply = "我这会儿没接上（" + (err or "模型没回话") + "）。再说一次试试？"
     ms = int((time.time() - t0) * 1000)
+    if (not failed) and traj:
+        # 技能自增长：把这条成功轨迹（≥2 步）归纳成带槽位的配方
+        try:
+            import laap_dive_skills as _SK2  # noqa: PLC0415
+            _SK2.observe(q, traj, True)
+        except Exception:  # noqa: BLE001
+            pass
     if record and not failed:
         try:
             CL.record_turn(q, reply, source="typed", session="dive")
@@ -249,6 +318,24 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
         _post_turn_async(q, reply)
     return {"ok": (not failed), "reply": reply, "tools": used, "ms": ms,
             "model": model, "error": err}
+
+
+def _recent_block(n: int = 12) -> str:
+    """最近发生过的事——文字脑的短期记忆（对话 + 任务结果 + 主动说话，都在这本账里）。"""
+    lines: List[str] = []
+    try:
+        import laap_dive_chatlog as CL  # noqa: PLC0415
+        for r in CL.recent(n):
+            who = "lorry" if r.get("role") == "user" else "你"
+            src = {"voice": "语音", "typed": "打字", "proactive": "主动", "task": "任务"}.get(
+                str(r.get("source")), str(r.get("source")))
+            t = str(r.get("text") or "").replace("\n", " ")[:140]
+            lines.append("- " + str(r.get("time") or "")[:5] + " " + who + "（" + src + "）：" + t)
+    except Exception:  # noqa: BLE001
+        pass
+    if not lines:
+        return ""
+    return "[最近发生过的事 · 你的短期记忆（真的发生过，别说不记得）]" + chr(10) + chr(10).join(lines)
 
 
 def _context_line() -> str:

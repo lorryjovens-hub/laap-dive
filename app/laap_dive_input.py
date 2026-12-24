@@ -61,6 +61,7 @@ KEYEVENTF_UNICODE = 0x0004
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
 MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP = 0x0020, 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
 
 
 class _KEYBDINPUT(ctypes.Structure):
@@ -149,6 +150,20 @@ _BUTTONS = {
 }
 
 
+def _send_mouse(x: int, y: int, down_flag: int, up_flag: int, hold_ms: float = 60.0) -> bool:
+    """SendInput 鼠标按下/抬起（比 mouse_event 更被 WinUI 认）。"""
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.05)
+    evs = (_INPUT * 2)()
+    for i, fl in enumerate((down_flag, up_flag)):
+        evs[i].type = INPUT_MOUSE
+        evs[i].mi = _MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=fl, time=0, dwExtraInfo=None)
+    n = user32.SendInput(1, ctypes.byref(evs[0]), ctypes.sizeof(_INPUT))
+    time.sleep(hold_ms / 1000.0)
+    m = user32.SendInput(1, ctypes.byref(evs[1]), ctypes.sizeof(_INPUT))
+    return n == 1 and m == 1
+
+
 def click(x: int, y: int, button: str = "left", double: bool = False) -> tuple[bool, str]:
     btn = str(button or "left").lower()
     if btn not in _BUTTONS:
@@ -158,13 +173,103 @@ def click(x: int, y: int, button: str = "left", double: bool = False) -> tuple[b
         user32.SetCursorPos(int(x), int(y))
         time.sleep(0.03)
         for _ in range(2 if double else 1):
-            user32.mouse_event(down, 0, 0, 0, 0)
-            time.sleep(0.02)
-            user32.mouse_event(up, 0, 0, 0, 0)
-            time.sleep(0.06)
+            # SendInput 优先（Win11 的 WinUI 对话框不认老的 mouse_event —— 实测点了没反应），
+            # 送不进去再退回 mouse_event。
+            if not _send_mouse(int(x), int(y), down, up):
+                user32.mouse_event(down, 0, 0, 0, 0)
+                time.sleep(0.02)
+                user32.mouse_event(up, 0, 0, 0, 0)
+                time.sleep(0.06)
         return True, f"点了 ({x}, {y}) {btn}"
     except Exception as exc:  # noqa: BLE001
-        return False, f"mouse_event 失败：{exc}"
+        return False, f"点击失败：{exc}"
+
+
+def find_window(title: str) -> int:
+    """按标题片段找顶层可见窗口（EnumWindows）。找不到返回 0。"""
+    q = str(title or "").strip().lower()
+    if not q:
+        return 0
+    found = []
+    try:
+        from ctypes import wintypes as _wt
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, _wt.HWND, _wt.LPARAM)
+        def _cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            t = buf.value or ""
+            if q in t.lower():
+                found.append(int(hwnd))
+                return False
+            return True
+
+        user32.EnumWindows(_cb, 0)
+    except Exception:  # noqa: BLE001
+        return 0
+    return found[0] if found else 0
+
+
+# 中文名 vs 英文窗口标题（本机记事本 UI 是英文 Notepad；说「记事本」也要找得到）
+_TITLE_ALIAS = {
+    "记事本": ("notepad", "记事本"),
+    "计算器": ("calculator", "计算器"),
+    "画图": ("paint", "画图"),
+    "文件资源管理器": ("文件资源管理器", "file explorer"),
+    "任务管理器": ("任务管理器", "task manager"),
+    "命令提示符": ("命令提示符", "command prompt", "cmd"),
+    "资源管理器": ("文件资源管理器", "file explorer"),
+}
+
+
+def focus(title: str) -> tuple[bool, str]:
+    """把标题里带 title 的那个窗口提到前台（SendInput 打字之前必须先做这一步）。"""
+    q = str(title or "").strip()
+    hwnd = find_window(q)
+    if not hwnd:
+        for alt in _TITLE_ALIAS.get(q, ()):
+            hwnd = find_window(alt)
+            if hwnd:
+                break
+    if not hwnd:
+        return False, f"没找到标题带「{title}」的窗口"
+    try:
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        fg = user32.GetForegroundWindow()
+        cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        if attached:
+            user32.AttachThreadInput(fg_tid, cur_tid, False)
+        time.sleep(0.15)
+        return True, "已把窗口提到前台"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"提前台失败：{type(exc).__name__}: {exc}"
+
+
+def scroll(notches: int = 3, x: int | None = None, y: int | None = None) -> tuple[bool, str]:
+    """鼠标滚轮：正数向上、负数向下（一格 = 120）。给了坐标就先移到那儿再滚。"""
+    try:
+        if x is not None and y is not None:
+            user32.SetCursorPos(int(x), int(y))
+            time.sleep(0.03)
+        n = int(notches)
+        step = 120 if n > 0 else -120
+        for _ in range(abs(n)):
+            user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, step, 0)
+            time.sleep(0.012)
+        return True, f"滚了 {n} 格"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"滚轮失败：{type(exc).__name__}: {exc}"
 
 
 # ── UIA 找元素（DeepDive 的 uia-find.ps1）────────────────────────────────────

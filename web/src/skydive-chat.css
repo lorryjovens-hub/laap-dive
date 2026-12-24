@@ -46,6 +46,9 @@
 /* ───────────── 悬浮球 ───────────── */
 .skc-orb {
   position: relative;
+  /* flex:none —— 不写的话容器高度不够时 flex 会把 148 高的球压扁（宽不变高变矮 → 椭圆）。
+     截图里那个「被压扁的彩色椭圆」就是这么来的。 */
+  flex: none;
   width: 148px;
   height: 148px;
   padding: 0;
@@ -78,14 +81,45 @@
 
 .skc-halo {
   position: absolute;
-  inset: 18%;
+  inset: 14%;
   border-radius: 50%;
-  background: radial-gradient(circle, color-mix(in srgb, var(--skc-accent) 46%, transparent) 0%, transparent 68%);
-  filter: blur(14px);
-  opacity: calc(0.45 + var(--skc-level) * 0.5);
+  background: radial-gradient(circle, color-mix(in srgb, var(--skc-accent) 62%, transparent) 0%, transparent 70%);
+  filter: blur(16px);
+  opacity: calc(0.55 + var(--skc-level) * 0.45);
   transform: scale(calc(0.92 + var(--skc-level) * 0.3));
   pointer-events: none;
   transition: background 400ms ease;
+}
+
+/* 暗底（球壳托）：窗口现在真透明了，球会浮在任意颜色的桌面上。
+   canvas 的彩虹是用 lighter（加色）叠的，在浅色背景上会整团淡成一片彩雾——
+   没有对比就没有「球」。这一层是自己带的暗色圆盘，中不中空、边缘化到 0，
+   所以看上去仍然只是一颗发光的球，而不是一个带边框的方块。 */
+.skc-bed {
+  position: absolute;
+  inset: 6%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(13, 15, 32, 0.94) 0%,
+    rgba(16, 18, 40, 0.86) 44%,
+    rgba(16, 18, 40, 0.52) 66%,
+    rgba(16, 18, 40, 0.16) 82%,
+    rgba(16, 18, 40, 0) 92%
+  );
+  filter: blur(6px);
+  opacity: calc(0.9 + var(--skc-level) * 0.1);
+  pointer-events: none;
+}
+
+/* 窗口模式下球底下的那个词（待机/听/想…）：窗口是透明的，底可能是白的，
+   淡白字直接看不见了 —— 给它一粒深色胶囊自己托住自己。 */
+.skc-root[data-skc-surface="window"] .skc-tag {
+  bottom: 0;
+  padding: 1px 9px 2px;
+  border-radius: 999px;
+  color: rgba(233, 229, 246, 0.9);
+  background: rgba(12, 14, 28, 0.62);
 }
 
 .skc-tag {
@@ -449,11 +483,14 @@
   width: 344px;
   max-width: calc(100vw - 40px);
   /* 设置项越加越多（引擎/主动观察/LAAP 开关）——面板超过窗口高度会把顶栏顶出去（实测 top=-83）。
-     窗口里下面还有 148px 的球 + 14px gap + 26px 边距，所以上限 = 100vh - 214px，内部滚动。 */
+     窗口里下面还有 148px 的球 + 14px gap + 26px 边距，所以上限 = 100vh - 214px。
+     滚动只留一个：外层 flex 列（头 + logo 不滚），.skc-set-body 里 flex:1 min-height:0 自己滚。
+     之前外层 overflow-y:auto 和 .skc-set-body 的 max-height:58vh 同时滚 → 两条滚动条并排，看着割裂。 */
   max-height: calc(100vh - 214px);
   box-sizing: border-box;
-  overflow-y: auto;
-  overflow-x: hidden;   /* 2px 溢出也会长出一条横向滚动条（实测 scrollWidth 329 vs 327） */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   overscroll-behavior: contain;
   background: var(--skc-glass);
   border: 1px solid var(--skc-line);
@@ -465,6 +502,7 @@
   animation: skc-panel-in 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .skc-set-head {
+  flex: none;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -492,8 +530,20 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 58vh;
-  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;             /* flex 子项默认 min-height:auto → 不写这行就不会缩、不会滚 */
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+.skc-set-body::-webkit-scrollbar {
+  width: 6px;
+}
+.skc-set-body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
 }
 .skc-set-row {
   display: flex;
@@ -655,15 +705,17 @@
   object-fit: cover;
 }
 
-/* 设置页顶部的 LAAP 新 logo（圆角美术卡） */
+/* 设置页顶部的 LAAP 字标（透明底「抠图」版：从黑底美术卡按亮度提 alpha 抠出来的，
+   背景没了只剩字与电路辉光，浮在深色卡上不再是一块黑矩形）。 */
 .skc-set-logo {
+  flex: none;
   display: block;
   width: 100%;
-  height: 62px;
-  object-fit: cover;
-  border-radius: 12px;
-  border: 1px solid var(--skc-line);
+  height: auto;
+  object-fit: contain;
   margin-bottom: 10px;
+  user-select: none;
+  filter: drop-shadow(0 0 14px rgba(120, 170, 255, 0.28));
 }
 
 /* ───────────── 头部工具（日历开关） ───────────── */
@@ -953,4 +1005,306 @@ button.skc-cal-cell:hover {
 }
 .skc-set-hint[data-local-voice="off"] {
   color: #e7b486;
+}
+
+/* ═══════════════════ 2026-12-24 · 液态玻璃（liquid glass）+ Q 弹手感 ═══════════════════
+   苹果味的做法：几层很淡的径向高光 + 顶部一道镜面边 + 深色底；交互用带过冲的弹簧曲线。
+   窗口模式（透明 WebView）不能 backdrop-filter（会渲成白块），所以全部用渐变与内阴影堆出来，
+   两种 surface 用的是同一套观感。 */
+.skc-settings {
+  width: min(560px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  border-radius: 30px;
+  padding: 18px 18px 14px;
+  isolation: isolate;
+  background:
+    radial-gradient(120% 90% at 10% -12%, rgba(168, 227, 223, 0.16), transparent 56%),
+    radial-gradient(110% 80% at 100% -6%, rgba(213, 183, 255, 0.14), transparent 52%),
+    linear-gradient(165deg, rgba(30, 34, 56, 0.93), rgba(10, 12, 22, 0.96));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 30px 80px rgba(0, 0, 0, 0.5),
+    0 4px 16px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05);
+  animation: skc-lens-in 560ms cubic-bezier(0.24, 1.45, 0.4, 1) both;
+}
+.skc-root[data-skc-surface="window"] .skc-settings {
+  background:
+    radial-gradient(120% 90% at 10% -12%, rgba(168, 227, 223, 0.15), transparent 56%),
+    radial-gradient(110% 80% at 100% -6%, rgba(213, 183, 255, 0.13), transparent 52%),
+    linear-gradient(165deg, rgba(28, 32, 52, 0.985), rgba(9, 11, 20, 0.99));
+}
+.skc-settings::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0) 26%);
+}
+.skc-settings > * {
+  position: relative;
+  z-index: 1;
+}
+.skc-set-head {
+  margin-bottom: 10px;
+}
+.skc-set-title {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+.skc-set-x {
+  border-radius: 999px;
+  transition: transform 360ms cubic-bezier(0.34, 1.56, 0.64, 1), background 160ms;
+}
+.skc-set-x:hover {
+  transform: scale(1.12);
+}
+.skc-set-x:active {
+  transform: scale(0.92);
+}
+
+/* 设置主体：两列（窄了自动一列），像控制中心 */
+.skc-set-body {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(232px, 1fr));
+  gap: 10px 16px;
+  align-content: start;
+  padding: 2px 4px 2px 2px;
+  scroll-behavior: smooth;
+}
+.skc-set-body > * {
+  min-width: 0;
+}
+.skc-set-body > .skc-set-sub,
+.skc-set-body > .skc-caps,
+.skc-set-body > .skc-chips,
+.skc-set-body > .skc-set-hint {
+  grid-column: 1 / -1;
+}
+.skc-set-sub {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  color: color-mix(in srgb, var(--skc-ink) 72%, transparent);
+}
+.skc-set-sub::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--skc-accent);
+  box-shadow: 0 0 10px var(--skc-accent);
+}
+.skc-set-sub::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0));
+}
+.skc-set-in {
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 9px 11px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -1px 0 rgba(0, 0, 0, 0.22);
+  transition: border-color 180ms, background 180ms,
+    box-shadow 300ms cubic-bezier(0.34, 1.56, 0.64, 1), transform 300ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.skc-set-in:hover {
+  background: rgba(255, 255, 255, 0.085);
+}
+.skc-set-in:focus {
+  border-color: color-mix(in srgb, var(--skc-accent) 65%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--skc-accent) 20%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+/* 滑块：轨道细、拇指像一滴水 */
+.skc-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+}
+.skc-range:focus {
+  box-shadow: none;
+}
+.skc-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--skc-accent) 45%, rgba(255, 255, 255, 0.1)), rgba(255, 255, 255, 0.14));
+}
+.skc-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
+  border-radius: 50%;
+  border: 0;
+  background: radial-gradient(circle at 35% 30%, #ffffff, var(--skc-accent));
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  transition: transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.skc-range:active::-webkit-slider-thumb {
+  transform: scale(1.25);
+}
+/* 圆角选片（音色 / 风格 / 模型渠道） */
+.skc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.skc-chip {
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--skc-dim);
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: transform 380ms cubic-bezier(0.34, 1.56, 0.64, 1), background 160ms, color 160ms,
+    border-color 160ms, box-shadow 220ms;
+}
+.skc-chip:hover {
+  color: var(--skc-ink);
+  background: rgba(255, 255, 255, 0.09);
+  transform: translateY(-1px) scale(1.03);
+}
+.skc-chip:active {
+  transform: scale(0.94);
+}
+.skc-chip[data-on] {
+  color: #0e1220;
+  font-weight: 600;
+  border-color: transparent;
+  background: linear-gradient(180deg, #d6f5f1, var(--skc-accent));
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--skc-accent) 32%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+.skc-chip:focus-visible {
+  outline: 2px solid var(--skc-accent);
+  outline-offset: 2px;
+}
+.skc-prov {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.skc-link {
+  border: 0;
+  background: none;
+  color: var(--skc-accent);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 8px;
+  opacity: 0.82;
+  transition: opacity 160ms, transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.skc-link:hover {
+  opacity: 1;
+  transform: translateY(-1px) scale(1.04);
+}
+.skc-link:active {
+  transform: scale(0.94);
+}
+/* 能力胶囊：按下去有回弹，亮了会发光 */
+.skc-cap {
+  transition: transform 380ms cubic-bezier(0.34, 1.56, 0.64, 1), background 160ms, color 160ms,
+    border-color 160ms, box-shadow 220ms;
+}
+.skc-cap:hover {
+  transform: translateY(-1px);
+}
+.skc-cap:active {
+  transform: scale(0.95);
+}
+.skc-cap[data-on] {
+  background: color-mix(in srgb, var(--skc-accent) 13%, rgba(255, 255, 255, 0.04));
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--skc-accent) 20%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+/* 分段控件 / 主按钮 / 退出：同样的弹簧 */
+.skc-segbtn,
+.skc-set-save,
+.skc-set-quit {
+  transition: transform 360ms cubic-bezier(0.34, 1.56, 0.64, 1), background 180ms, color 180ms,
+    border-color 180ms, box-shadow 240ms;
+}
+.skc-segbtn:active,
+.skc-set-quit:active {
+  transform: scale(0.95);
+}
+.skc-set-save:hover {
+  transform: translateY(-1px) scale(1.03);
+  box-shadow: 0 10px 24px color-mix(in srgb, var(--skc-accent) 36%, transparent);
+}
+.skc-set-save:active {
+  transform: scale(0.94);
+}
+
+@keyframes skc-lens-in {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.94);
+  }
+  62% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1.012);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skc-settings {
+    animation: none;
+  }
+  .skc-chip,
+  .skc-cap,
+  .skc-set-in,
+  .skc-set-save,
+  .skc-set-quit,
+  .skc-segbtn {
+    transition: none;
+  }
+}
+
+/* 设置页开着时让面板占满整个窗口：球的 148px 让出来，设置页就能长到 ~830 高（584 宽）。
+   球用 display:none 藏（不从 DOM 移除——orb 的 canvas 由一次性 effect 创建，重挂载会变空白）。 */
+.skc-root[data-skc-settingsopen] .skc-orb {
+  display: none;
+}
+.skc-root[data-skc-settingsopen] {
+  gap: 0;
+}
+.skc-root[data-skc-settingsopen] .skc-settings {
+  width: min(566px, calc(100vw - 16px));
+  max-height: calc(100vh - 32px);
+}
+
+/* 字标收小：新面板里它不该占三分之一屏 */
+.skc-set-logo {
+  max-height: 92px;
+  max-width: 260px;
+  width: auto;
+  margin: 2px 0 6px;
+  align-self: flex-start;
+}
+.skc-set-row > span {
+  width: 74px;
+}
+.skc-set-row {
+  font-size: 12px;
+  min-height: 30px;
 }

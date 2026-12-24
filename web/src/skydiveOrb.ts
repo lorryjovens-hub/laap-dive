@@ -87,10 +87,10 @@ function buildColors(tint: string): string[] {
   const out: string[] = [];
   for (let gi = 0; gi <= G_STEPS; gi++) {
     const g = gi / G_STEPS;
-    // 亮部（未扫光）是淡的近白色带一点 tint；暗部（扫光后）回到 tint 本色
-    const r = Math.round(lerp(236, tr * 0.62, g));
-    const gg = Math.round(lerp(234, tg * 0.7, g));
-    const b = Math.round(lerp(250, tb * 0.86, g));
+    // 亮部（未扫光）近白；暗部（扫光后）不是发黑而是回到 tint 本色（原来 darkend 到 0.62×，深底上看起来发死）
+    const r = Math.round(lerp(248, tr, g));
+    const gg = Math.round(lerp(248, tg, g));
+    const b = Math.round(lerp(255, tb, g));
     for (let ai = 0; ai <= A_STEPS; ai++) out.push(`rgba(${r},${gg},${b},${(ai / A_STEPS).toFixed(3)})`);
   }
   colorCache.set(tint, out);
@@ -113,12 +113,25 @@ export function createDottedOrb(canvas: HTMLCanvasElement): DottedOrb {
   let COLORS = buildColors("#a8e3df");
   let tint = "#a8e3df";
 
+  let dprNow = 1;
   if (ctx) {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvas.width = Math.round(CANVAS * dpr);
-    canvas.height = Math.round(CANVAS * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    dprNow = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.round(CANVAS * dprNow);
+    canvas.height = Math.round(CANVAS * dprNow);
+    ctx.setTransform(dprNow, 0, 0, dprNow, 0, 0);
   }
+
+  /* 2026-12-22 光棱改在离屏画布上画，再用椭圆径向 alpha 把边缘柔掉。
+   * 为什么：之前是硬 clip（ctx.ellipse → clip）—— 浅色底/窗口边上那道被切断的
+   * 椭圆边就是「难看的色块」。硬边色块换不掉颜色，只能换「怎么收边」：
+   * 中心不透明 → 边缘渐变到 0，轮廓自己化开，不再有剪出来的硬边。
+   * 必须离屏：destination-in 会作用于整张画布，直接在主画布上做会把已经画好的
+   * bloom 一起擦掉。 */
+  const OFF = document.createElement("canvas");
+  OFF.width = canvas.width;
+  OFF.height = canvas.height;
+  const octx = OFF.getContext("2d");
+  if (octx) octx.setTransform(dprNow, 0, 0, dprNow, 0, 0);
 
   const lit = new Float32Array(N);
   const SX = new Float32Array(N);
@@ -151,62 +164,98 @@ export function createDottedOrb(canvas: HTMLCanvasElement): DottedOrb {
   type Lobe = { x: number; y: number; r: number; rgb: [number, number, number]; a: number; ph: number };
   const LENS = 0.42;
   const LOBES: Lobe[] = [
-    { x: 0, y: -44, r: 104, rgb: [70, 245, 110], a: 0.5, ph: 0.0 },
-    { x: -50, y: -2, r: 62, rgb: [120, 190, 255], a: 0.46, ph: 1.1 },
-    { x: 44, y: 0, r: 66, rgb: [255, 130, 230], a: 0.46, ph: 2.2 },
-    { x: 0, y: 40, r: 92, rgb: [255, 165, 60], a: 0.5, ph: 3.0 },
-    { x: 34, y: 30, r: 54, rgb: [170, 90, 255], a: 0.42, ph: 4.1 },
-    { x: 0, y: 0, r: 66, rgb: [255, 248, 235], a: 0.7, ph: 5.0 },
+    { x: 0, y: -44, r: 106, rgb: [76, 255, 128], a: 0.66, ph: 0.0 },     // 上绿
+    { x: -52, y: -2, r: 66, rgb: [96, 176, 255], a: 0.62, ph: 1.1 },     // 左蓝
+    { x: 46, y: 0, r: 70, rgb: [255, 108, 228], a: 0.64, ph: 2.2 },      // 右粉
+    { x: 0, y: 40, r: 96, rgb: [255, 150, 44], a: 0.66, ph: 3.0 },       // 下橙
+    { x: 36, y: 30, r: 58, rgb: [178, 84, 255], a: 0.58, ph: 4.1 },      // 右下紫
+    { x: 0, y: 0, r: 70, rgb: [255, 250, 240], a: 0.82, ph: 5.0 },       // 核心白
   ];
 
   const LENS_RX = 118; // 镜片半径（canvas 260 的一半 130 留 12px 余量，不触边）
 
-  const drawSpectrum = (t: number, lvl: number, alphaMul: number) => {
+  /** 镜片外面的光晕（bloom）：没有它，球就只是椭圆里的一块彩色，深底上不够「亮」。 */
+  const drawBloom = (t: number, lvl: number, alphaMul: number) => {
     if (!ctx) return;
-    /* 镜片外缘裁成一道干净的椭圆：原先六团渐变直接铺出去，最外圈是渐隐的，
-       在浅色桌面 / 窗口边上看起来就是糊的（「边缘不清晰」）。裁完再描一道细棱，
-       轮廓就立住了。 */
-    ctx.save();
-    ctx.beginPath();
-    ctx.ellipse(C0, C0, LENS_RX, LENS_RX * LENS, 0, 0, TAU);
-    ctx.clip();
     ctx.save();
     ctx.translate(C0, C0);
     ctx.scale(1, LENS);
     ctx.globalCompositeOperation = "lighter";
+    const pulse = 0.86 + 0.14 * Math.sin(t * 1.7);
+    const g = ctx.createRadialGradient(0, 0, 6, 0, 0, 132);
+    g.addColorStop(0, `rgba(186, 152, 255, ${((0.30 + 0.24 * lvl) * pulse * alphaMul).toFixed(3)})`);
+    g.addColorStop(0.42, `rgba(104, 170, 255, ${((0.16 + 0.14 * lvl) * alphaMul).toFixed(3)})`);
+    g.addColorStop(0.72, `rgba(255, 170, 210, ${((0.07 + 0.08 * lvl) * alphaMul).toFixed(3)})`);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, 132, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  };
+
+  const drawSpectrum = (t: number, lvl: number, alphaMul: number) => {
+    if (!ctx || !octx) return;
+    octx.clearRect(0, 0, CANVAS, CANVAS);
+    octx.save();
+    octx.translate(C0, C0);
+    octx.scale(1, LENS);
+    octx.globalCompositeOperation = "lighter";
     const grow = 1.0 + 0.32 * lvl;
-    const bright = 0.82 + 0.6 * lvl + 0.06 * Math.sin(t * 2.1);
+    const bright = 0.98 + 0.55 * lvl + 0.08 * Math.sin(t * 2.1);
     for (const l of LOBES) {
       const br = 1 + 0.07 * Math.sin(t * 1.4 + l.ph);
       const r = l.r * br * grow;
       const y = l.y / LENS; // 被 scale(1, LENS) 压扁后回到屏幕上的位置
-      const g = ctx.createRadialGradient(l.x, y, 0, l.x, y, r);
+      const g = octx.createRadialGradient(l.x, y, 0, l.x, y, r);
       const [rr, gg, bb] = l.rgb;
-      const a = Math.min(1, l.a * bright * 1.3) * alphaMul;
+      const a = Math.min(1, l.a * bright * 1.25) * alphaMul;
       g.addColorStop(0, `rgba(${rr},${gg},${bb},${a.toFixed(3)})`);
       g.addColorStop(0.55, `rgba(${rr},${gg},${bb},${(a * 0.42).toFixed(3)})`);
       g.addColorStop(1, `rgba(${rr},${gg},${bb},0)`);
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(l.x, y, r, 0, TAU);
-      ctx.fill();
+      octx.fillStyle = g;
+      octx.beginPath();
+      octx.arc(l.x, y, r, 0, TAU);
+      octx.fill();
     }
     // 穿过中心的一道细亮线（参考图里那条光缝）
-    const lg = ctx.createLinearGradient(-96, 0, 96, 0);
+    const lg = octx.createLinearGradient(-96, 0, 96, 0);
     const la = Math.min(1, (0.42 + 0.4 * lvl) * alphaMul);
     lg.addColorStop(0, "rgba(255,255,255,0)");
     lg.addColorStop(0.32, `rgba(255,255,255,${(la * 0.5).toFixed(3)})`);
     lg.addColorStop(0.5, `rgba(255,255,255,${la.toFixed(3)})`);
     lg.addColorStop(0.68, `rgba(255,255,255,${(la * 0.5).toFixed(3)})`);
     lg.addColorStop(1, "rgba(255,255,255,0)");
-    ctx.fillStyle = lg;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 92, 5, 0, 0, TAU);
-    ctx.fill();
-    ctx.restore(); // 退出 translate+scale
-    ctx.restore(); // 退出 clip
+    octx.fillStyle = lg;
+    octx.beginPath();
+    octx.ellipse(0, 0, 92, 5, 0, 0, TAU);
+    octx.fill();
+    octx.restore();
 
-    // 棱线：一条细亮边把镜片轮廓收住（不调 filter，避免又糊）
+    // 柔化椭圆边缘：中心 1 → 边缘 0（destination-in，保留中心颜色，收掉硬边）
+    octx.save();
+    octx.globalCompositeOperation = "destination-in";
+    octx.translate(C0, C0);
+    octx.scale(1, LENS);
+    const mask = octx.createRadialGradient(0, 0, 0, 0, 0, LENS_RX);
+    mask.addColorStop(0, "rgba(0,0,0,1)");
+    mask.addColorStop(0.55, "rgba(0,0,0,1)");
+    mask.addColorStop(0.82, "rgba(0,0,0,0.62)");
+    mask.addColorStop(0.95, "rgba(0,0,0,0.16)");
+    mask.addColorStop(1, "rgba(0,0,0,0)");
+    octx.fillStyle = mask;
+    octx.beginPath();
+    octx.arc(0, 0, LENS_RX, 0, TAU);
+    octx.fill();
+    octx.restore();
+
+    // 叠回主画布（lighter 保持「光」的观感）
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(OFF, 0, 0, CANVAS, CANVAS);
+    ctx.restore();
+
+    // 棱线：一条很淡的细边把镜片轮廓轻轻收住（白色 alpha，浅底上不可见，深底上是细光边）
     const rim = ctx.createLinearGradient(C0 - LENS_RX, C0, C0 + LENS_RX, C0);
     const ra = Math.min(1, 0.16 + 0.34 * lvl) * alphaMul;
     rim.addColorStop(0, "rgba(255,255,255,0.04)");
@@ -231,7 +280,8 @@ export function createDottedOrb(canvas: HTMLCanvasElement): DottedOrb {
     time += d;
     P.rot += P.spin * d;
 
-    // 光棱先铺在底下，点云球壳浮在光上
+    // 光晕在裁切外面；光棱先铺在底下，点云球壳浮在光上
+    drawBloom(time, clamp01(P.level), P.alpha);
     drawSpectrum(time, clamp01(P.level), P.alpha);
 
     const yaw = P.rot + P.vortex;
@@ -323,11 +373,11 @@ export function createDottedOrb(canvas: HTMLCanvasElement): DottedOrb {
 
       const g = clamp01((P.sweep * 1.4 - u) / 0.4);
       let a =
-        0.1 +
-        0.035 * Math.sin(DS[n] + time * 1.6) * (1 - g) +
-        0.32 * depth * depth +
-        0.75 * l * (1 - g) +
-        g * (0.55 + 0.4 * depth) +
+        0.14 +
+        0.04 * Math.sin(DS[n] + time * 1.6) * (1 - g) +
+        0.36 * depth * depth +
+        0.8 * l * (1 - g) +
+        g * (0.6 + 0.4 * depth) +
         2 * g * (1 - g);
       a = Math.max(a, P.floor * (0.7 + 0.3 * depth));
       a = a * levelGain;
@@ -337,7 +387,7 @@ export function createDottedOrb(canvas: HTMLCanvasElement): DottedOrb {
       SX[n] = C0 + ox;
       SY[n] = C0 + oy;
       SD[n] = depth;
-      SR[n] = (1.15 * (0.45 + 0.75 * depth) * f + 0.9 * l + g * 0.25) * (1 + P.rad) * (0.4 + 0.6 * eo) * (1 + 0.3 * level);
+      SR[n] = (1.3 * (0.45 + 0.75 * depth) * f + 1.05 * l + g * 0.3) * (1 + P.rad) * (0.4 + 0.6 * eo) * (1 + 0.3 * level);
       const ai = Math.round(a * A_STEPS);
       const gi = Math.round(g * G_STEPS);
       SC[n] = ai <= 0 ? -1 : gi * (A_STEPS + 1) + ai;

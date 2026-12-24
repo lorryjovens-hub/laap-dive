@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
-STATE_FILE = HERE / "_state" / "dive-guard-pending.json"
+STATE_FILE = Path(os.environ.get("LAAP_DIVE_STATE_DIR") or (HERE / "_state")) / "dive-guard-pending.json"
 
 # 只读工具：不碰外界状态，永远放行（列表之外的都算「会改东西」）
 READ_ONLY = {
@@ -31,7 +32,7 @@ READ_ONLY = {
     "search_skills", "read_skill", "google_search", "web_fetch", "recall",
 }
 # 「落到屏幕上」的动作：Calm 守卫只盯它们
-UI_TOOLS = {"click", "type_text", "press_keys", "browser_click", "browser_type", "browser_key", "pc_click", "pc_type"}
+UI_TOOLS = {"click", "type_text", "press_keys", "fast_steps", "browser_click", "browser_type", "browser_key", "pc_click", "pc_type"}
 # 这些工具本身就是有后果的（即便参数里没有风险词）
 ALWAYS_CONFIRM_IN_STANDARD: set = set()
 

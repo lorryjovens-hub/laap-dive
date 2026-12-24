@@ -33,8 +33,37 @@ def _log(tag: str, msg: str) -> None:
         pass
 
 
+def _full_laap_roots() -> list[str]:
+    """「完整 LAAP 环境」在哪：laap_plugins / laap_agent_pro / laap.coder 的根。
+
+    它们不在 laap-dive 仓库里，在 LAAP 主仓的 laap-hardware/ 下：
+      laap_plugins.devagent  → 写代码的入口（kind=code）
+      laap_agent_pro         → 长程执行体（kind=agent）
+      laap.coder.engine      → LaapCoder（laap_coder_run.py 调它）
+    打包版会自带一份 kit/（kit/laap + kit/laap-hardware），所以两边都找。
+    """
+    cands: list[Path] = []
+    for env in ("LAAP_DIVE_KIT", "LAAP_HARDWARE_DIR"):
+        v = (os.environ.get(env) or "").strip()
+        if v:
+            cands.append(Path(v))
+    pkg = HERE.parent
+    for base in (pkg, Path(os.environ.get("LAAP_ROOT") or pkg)):
+        cands += [base / "kit" / "laap-hardware", base / "laap-hardware"]
+    cands.append(Path(r"D:\LAAP\laap-hardware"))
+    out: list[str] = []
+    for c in cands:
+        if c.is_dir() and (c / "laap_plugins").is_dir() and str(c) not in out:
+            out.append(str(c))
+    return out
+
+
 def _bootstrap() -> None:
-    for p in (str(HERE), r"D:\LAAP"):
+    paths: list[str] = []
+    for hw in _full_laap_roots():
+        paths += [hw, str(Path(hw).parent)]      # hw 里是 laap_plugins/laap_paths，父级里是 laap 包
+    paths += [str(HERE), r"D:\LAAP"]
+    for p in reversed(paths):
         if p not in sys.path:
             sys.path.insert(0, p)
 

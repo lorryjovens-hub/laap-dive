@@ -29,7 +29,7 @@ import laap_dive_settings as S
 import laap_dive_vision as V
 
 HERE = Path(__file__).resolve().parent
-STATE = HERE / "_state"
+STATE = Path(os.environ.get("LAAP_DIVE_STATE_DIR") or (HERE / "_state"))
 SHOT_DIR = STATE / "dive-shots"
 DEFAULT_BROWSER = r"I:\ms-playwright\chromium-1234\chrome-win64\chrome.exe"
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", r"I:\ms-playwright")

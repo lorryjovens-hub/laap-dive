@@ -22,10 +22,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "app"
 WEB = ROOT / "web"
-STATE = ROOT / "_state"
+if str(APP) not in sys.path:
+    sys.path.insert(0, str(APP))
+
+# 状态放哪：跟内嵌在 LAAP-lumen 里的那一套共用同一个家（~/.laap/dive）。
+# 定又在前——各模块 import 时就把路径读死了。app/ 不全时退回包内 _state。
+try:
+    import laap_dive_paths as _PATHS  # noqa: E402
+    STATE = _PATHS.state_dir()
+except Exception:  # noqa: BLE001
+    _PATHS = None
+    STATE = ROOT / "_state"
 LOGS = STATE / "logs"
 PYW = ROOT / "python" / "pythonw.exe"
 PYP = ROOT / "python" / "python.exe"
+# 仓库里直接跑（没装自带 python 时）→ 退回当前解释器，别让 _spawn 扑空
+if not PYW.exists():
+    _cur = Path(sys.executable)
+    _curw = _cur.with_name("pythonw.exe")
+    PYW = _curw if _curw.exists() else _cur
+    PYP = _cur
 
 GW_PORT = 8814
 WEB_PORT = 8812
@@ -47,19 +63,24 @@ def _log(msg: str) -> None:
 
 def child_env() -> dict:
     e = dict(os.environ)
-    e.update({
-        "LAAP_ROOT": str(ROOT),
-        "LAAP_DIVE_STATE_DIR": str(STATE),
-        "LAAP_DIVE_SETTINGS": str(STATE / "dive-settings.json"),
-        "LAAP_DIVE_TASKS": str(STATE / "dive-tasks"),
-        "LAAP_DIVE_WORK": str(STATE / "dive-workspace"),
-        "LAAP_DIVE_RECIPES": str(STATE / "dive-recipes.json"),
-        "LAAP_DIVE_GEN_DIR": str(STATE / "dive-generated"),
-        "LAAP_DIVE_SHOT_DIR": str(STATE / "dive-shots"),
-        "LAAP_DIVE_HANA_SESSION": str(STATE / "dive-hana-session.json"),
-        "LAAP_DIVE_PYTHON": str(PYP),
-        "PYTHONUTF8": "1",
-    })
+    # LAAP_ROOT：独立包 = 包根（包里自带 _state/seed3-voice.key 等）；
+    # 仓库里跑 = 上一级（D:\LAAP，LAAP 的真身）。以前两种都写 ROOT，仓库里跑会找错地方。
+    laap_root = ROOT if (ROOT / "python").exists() else ROOT.parent
+    e.update({"LAAP_ROOT": str(laap_root), "LAAP_DIVE_PYTHON": str(PYP), "PYTHONUTF8": "1"})
+    if _PATHS is not None:
+        for k, v in _PATHS.derived(STATE).items():
+            e[k] = str(v)
+    else:
+        e.update({
+            "LAAP_DIVE_STATE_DIR": str(STATE),
+            "LAAP_DIVE_SETTINGS": str(STATE / "dive-settings.json"),
+            "LAAP_DIVE_TASKS": str(STATE / "dive-tasks"),
+            "LAAP_DIVE_WORK": str(STATE / "dive-workspace"),
+            "LAAP_DIVE_RECIPES": str(STATE / "dive-recipes.json"),
+            "LAAP_DIVE_GEN_DIR": str(STATE / "dive-generated"),
+            "LAAP_DIVE_SHOT_DIR": str(STATE / "dive-shots"),
+            "LAAP_DIVE_HANA_SESSION": str(STATE / "dive-hana-session.json"),
+        })
     return e
 
 
@@ -244,15 +265,29 @@ def cmd_start(no_ball: bool = False, browser_fallback: bool = True) -> int:
             _write_pids(pids)
             # 等窗口进程活着（1 秒起步）
             time.sleep(1.5)
-        # 4) 守望：球退了就把其余收走
+        # 4) 守望（常驻）：球退了才收工；网关中途死了就自己拉起来（1 分钟内最多 6 次）
+        beat = {"n": 0, "since": time.time()}
         while True:
             time.sleep(2.0)
             if not _ball_alive(_read_pids()):
                 _log("ball exited → stop gateway/web")
                 break
-            if not listening(GW_PORT):  # 网关被杀了就顺手带出来（球还挂着也用不了）
-                _log("gateway gone")
-                break
+            if not listening(GW_PORT):
+                now = time.time()
+                if now - beat["since"] > 60:
+                    beat = {"n": 0, "since": now}
+                beat["n"] += 1
+                if beat["n"] > 6:
+                    _log("gateway 反复死（>6 次/分）→ 放弃守望")
+                    break
+                _log(f"gateway gone → 重新拉起（第 {beat['n']} 次）")
+                try:
+                    p = _spawn([str(PYW), str(APP / "laap_dive_gateway.py")], "gateway.log")
+                    cur = _read_pids()
+                    cur["gateway"] = p.pid
+                    _write_pids(cur)
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"respawn gateway fail: {type(exc).__name__}: {exc}")
     else:
         if browser_fallback:
             try:

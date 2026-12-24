@@ -73,8 +73,13 @@ def health(timeout: float = 1.2) -> dict:
 
 
 def available() -> bool:
+    """能不能接管。warming 也算：端口已开，模型在后台加载，请求在加载锁上等。"""
     h = health()
-    return bool(h.get("ok")) and bool(h.get("asr_loaded")) and bool(h.get("tts_loaded"))
+    if not h.get("ok"):
+        return False
+    if h.get("warming"):
+        return True
+    return bool(h.get("asr_loaded")) and bool(h.get("tts_loaded"))
 
 
 def pcm16_to_wav(pcm: bytes, rate: int = IN_RATE, channels: int = 1) -> bytes:
@@ -313,7 +318,8 @@ def info() -> dict:
     h = health()
     sv_ok, sv_why = sensevoice_ready()
     out = {"base": BASE, "ok": bool(h.get("ok")), "asr_loaded": h.get("asr_loaded"),
-           "tts_loaded": h.get("tts_loaded"), "asr_engine": asr_engine(),
+           "tts_loaded": h.get("tts_loaded"), "warming": bool(h.get("warming")),
+           "asr_engine": asr_engine(),
            "sensevoice": {"ready": sv_ok, "dir": str(sensevoice_dir()), "reason": sv_why}}
     if h.get("error"):
         out["error"] = h["error"]

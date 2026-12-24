@@ -29,6 +29,7 @@ import base64
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -43,18 +44,26 @@ from websockets.asyncio.server import serve
 from websockets.datastructures import Headers
 from websockets.http11 import Response
 
-import laap_dive_brain as BRAIN
-import laap_dive_control as CONTROL
-import laap_dive_tools as DT
-
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+
+# 「家」要在别的 laap_dive_* 之前定下来——它们 import 时就把 state 路径算死了。
+import laap_dive_paths as _PATHS  # noqa: E402
+
+_PATHS.ensure_env()
+
+import laap_dive_brain as BRAIN  # noqa: E402
+import laap_dive_control as CONTROL  # noqa: E402
+import laap_dive_tools as DT  # noqa: E402
 
 LAAP = Path(os.environ.get("LAAP_ROOT") or r"D:\LAAP")
 HOST, PORT = "127.0.0.1", 8814
 UPSTREAM = "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue"
 MODEL = "1.2.6.1"
+# Seed-Realtime（端到端实时音视频通话，带眼睛）：屏幕上动的帧进同一条会话
+RT_URL = "wss://openspeech.bytedance.com/api/v3/realtime"
+RT_MODEL = "1.3.0.0"
 VOICE = os.environ.get("LAAP_DIVE_VOICE", "multi_female_xiaohe_taiwan_v3_uranus_bigtts")  # 小何 3.0
 KEY_FILE = LAAP / "_state" / "seed3-voice.key"
 LOG_FILE = HERE / "_scratch" / "laap-dive-gateway.log"
@@ -102,6 +111,16 @@ def _on_task_event(ev: dict) -> None:
 async def _push_task_event(ev: dict) -> None:
     msg = {"type": "task", "id": ev.get("id"), "kind": ev.get("kind"), "status": ev.get("status"),
            "goal": str(ev.get("goal") or "")[:120], "summary": str(ev.get("summary") or "")[:300]}
+    # 任务事件也要进对话账本 —— 不然「刚才做的两件做成了吗」只有气泡知道，文字脑一点都看不见
+    if ev.get("status") in ("done", "failed", "timeout", "partial"):
+        try:
+            import laap_dive_chatlog as _CLt  # noqa: PLC0415
+            st = {"done": "做完了", "failed": "没做成", "timeout": "超时", "partial": "部分完成"}.get(
+                str(ev.get("status")), str(ev.get("status")))
+            _CLt.record("aris", f"【任务·{st}】{str(ev.get('goal') or '')[:80]}：{str(ev.get('summary') or '')[:200]}",
+                        source="task", session="dive")
+        except Exception:  # noqa: BLE001
+            pass
     for c in list(CLIENTS.values()):
         try:
             await c["client"].send(json.dumps(msg, ensure_ascii=False))
@@ -219,20 +238,62 @@ def _mind() -> str:
     return ("\n[此刻] " + " | ".join(bits)) if bits else ""
 
 
-def session_create() -> dict:
+def _voice_cfg() -> dict:
+    """设置里的说话参数：音色 / 风格 / 语速 / 音量（缺了就用内置默认，夹到合法范围）。"""
+    out = {"voice": VOICE, "speed": 0, "loudness": 0, "style": "default", "style_prompt": ""}
+    try:
+        import laap_dive_settings as S  # noqa: PLC0415
+        v = S.load().get("voice") or {}
+        vid = str(v.get("voice_id") or "").strip()
+        if vid:
+            out["voice"] = vid
+        out["speed"] = max(-50, min(100, int(v.get("speed") or 0)))
+        out["loudness"] = max(-50, min(100, int(v.get("loudness") or 0)))
+        out["style"] = str(v.get("style") or "default")
+        out["style_prompt"] = S.style_prompt(out["style"])
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def session_create(realtime: bool = False) -> dict:
+    ext: dict = {"asr": {}, "tts": {}, "dialog": {}}
+    model = MODEL
+    if realtime:
+        model = RT_MODEL
+        try:
+            import laap_dive_video as _V  # noqa: PLC0415
+            _c = _V.cfg()
+            ext["video"] = {"frame_format": "JPEG", "frame_rate": int(_c["fps"])}
+        except Exception:  # noqa: BLE001
+            ext["video"] = {"frame_format": "JPEG", "frame_rate": 2}
+    vc = _voice_cfg()
     return {
         "type": "session.create",
         "session": {
-            "model": MODEL,
-            "instructions": PERSONA + _mind(),
+            "model": model,
+            "instructions": PERSONA + vc["style_prompt"] + _mind(),
             "audio": {
                 "input": {"format": {"type": "pcm", "rate": 16000}},
-                "output": {"format": {"type": "pcm_s16le", "rate": 24000}, "voice": VOICE, "speed": 0, "loudness": 0},
+                "output": {"format": {"type": "pcm_s16le", "rate": 24000}, "voice": vc["voice"],
+                           "speed": vc["speed"], "loudness": vc["loudness"]},
             },
             "tools": DT.build_tools(),
         },
-        "extension": {"asr": {}, "tts": {}, "dialog": {}},
+        "extension": ext,
     }
+
+
+def rt_available() -> bool:
+    """现在要不要试 Seed-Realtime（带眼睛）：设置开着、且没刚被 403 挡回去（10 分钟内不重试）。"""
+    try:
+        import laap_dive_video as _V  # noqa: PLC0415
+        if not _V.realtime_enabled():
+            return False
+        until, _ = _V.rt_block()
+        return time.time() >= until
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def _send_json(ws, obj: dict) -> None:
@@ -388,6 +449,9 @@ async def local_session(client, cid: str) -> None:
                 await asyncio.sleep(0)
         if not st["closed"]:
             st["cancel"] = False
+            # 2026-12-22：播完留 350ms 护耳窗口——扬声器回声的尾巴还在，
+            # 立刻进入 listening 会让自己的尾音触发下一轮录音（自问自答）。
+            st["hold_until"] = time.time() + 0.35
             await set_state("listening")
 
     async def turn(pcm: bytes, spec_wait=None) -> None:
@@ -481,23 +545,47 @@ async def local_session(client, cid: str) -> None:
             gate = None
         EAGER = 10
         spec_len = 0
+        # 2026-12-22 本地伪流式字幕（SenseVoice 不是流式模型，但它只要 30~80ms/次）：
+        # 录音期间每 PARTIAL_EVERY 帧（12 帧 = 240ms）把已录的整段再解码一次，
+        # 有变化就发 transcript(final=False)。UI 已支持（seeduplex delta 同格式）。
+        PARTIAL_EVERY = 12
+        partial_busy = False
+        partial_text = ""
+        n_partial = 0
+        echo_floor = None       # 说话期间的回声地板（自适应阈值用）
         while not st["closed"]:
             try:
                 chunk = await asyncio.wait_for(q.get(), timeout=0.5)
             except asyncio.TimeoutError:
                 continue
             lvl = LV.rms(chunk)
+            if time.time() < st.get("hold_until", 0):
+                continue
             if st["state"] == "speaking":
-                if barge_in and not st["muted"] and lvl > max(0.06, noise * 4):
-                    loud += 1
-                    if loud >= 20:      # 400ms 大声 → 当它在抢话
-                        st["cancel"] = True
-                        await _send_json(client, {"type": "canceled"})
-                        await set_state("listening")
+                if barge_in and not st["muted"]:
+                    # 2026-12-22：自适应回声地板。没有回声消除时（外放）自己的声音
+                    # 会把阈值踩穿 → 自打断。判据不是「有没有声音」，是「比我们自己
+                    # 刚才发出的声音更响吗」。
+                    if echo_floor is None:
+                        echo_floor = lvl
+                    elif lvl < echo_floor:
+                        echo_floor = echo_floor * 0.98 + lvl * 0.02   # 往下跟得快
+                    else:
+                        echo_floor = echo_floor * 0.995 + lvl * 0.005  # 往上跟得慢
+                    need = max(0.06, noise * 4, echo_floor * 2.5)
+                    if lvl > need:
+                        loud += 1
+                        if loud >= 20:      # 400ms 大声 → 当它在抢话
+                            st["cancel"] = True
+                            await _send_json(client, {"type": "canceled"})
+                            await set_state("listening")
+                            loud = 0
+                    else:
                         loud = 0
                 else:
                     loud = 0
                 continue
+            echo_floor = None
             if st["state"] != "listening" or st["muted"]:
                 continue
             thr = max(0.016, noise * 2.6)
@@ -516,11 +604,33 @@ async def local_session(client, cid: str) -> None:
                     if gate is not None:
                         gate.reset()
                     spec_len = 0
+                    partial_text = ""
+                    n_partial = 0
                     rec = bytearray(b"".join(pre))
                     pre.clear()
                     silence = 0
             else:
                 rec += chunk
+                n_partial += 1
+                if n_partial >= PARTIAL_EVERY and not partial_busy and len(rec) >= 9600:
+                    n_partial = 0
+                    partial_busy = True
+
+                    async def _partial(snap=bytes(rec)):
+                        nonlocal partial_busy, partial_text
+                        try:
+                            wav0 = LV.pcm16_to_wav(snap, 16000)
+                            t0 = await asyncio.to_thread(LV.asr_wav, wav0)
+                            t0 = (t0 or "").strip()
+                            if t0 and t0 != partial_text and st["state"] == "listening" and active:
+                                partial_text = t0
+                                await _send_json(client, {"type": "transcript", "text": t0, "final": False})
+                        except Exception:  # noqa: BLE001
+                            pass
+                        finally:
+                            partial_busy = False
+
+                    asyncio.create_task(_partial())
                 silence = silence + 1 if lvl < thr * 0.75 else 0
                 if lvl >= thr * 0.75 and gate is not None and gate.state == "holding":
                     gate.drop()       # 他又说下去了：刚才猜的作废（pipecat 的 DROPPING）
@@ -568,6 +678,82 @@ async def local_session(client, cid: str) -> None:
         _log("local", f"{cid} 本地语音会话结束")
 
 
+_PTR_RE = re.compile(
+    r"(?:看(?:一下|下|一眼)?(?:这里|这儿|这个|鼠标)"
+    r"|(?:这里|这儿|这个)(?:是|有)?(?:什么|啥)"
+    r"|这(?:是|有)?(?:什么|啥)"
+    r"|鼠标(?:指的?|在的?|停的?|这里|那里|旁边|这)"
+    r"|指着的?(?:这个|这里|那))"
+)
+
+
+def _is_pointer_ask(text: str) -> bool:
+    """「看这里 / 这是什么」——视觉指针口令（不进模型，本地截一块直接答）。"""
+    n = re.sub(r"[\s，。,.！!？?、~～]+", "", str(text or ""))
+    return bool(n and len(n) <= 30 and _PTR_RE.search(n))
+
+
+async def _pointer_quick(up, text: str, cid: str) -> None:
+    """视觉指针快速通道：鼠标指哪看哪（小范围放大 + 红准星），看完让语音直接念。"""
+    import laap_dive_vision as V  # noqa: PLC0415
+    import laap_dive_chatlog as CL  # noqa: PLC0415
+
+    try:
+        reply = await asyncio.to_thread(V.look_here, text)
+    except Exception as exc:  # noqa: BLE001
+        reply = f"没看成：{type(exc).__name__}"
+    _log("pointer", f"{cid} {text!r} → {str(reply)[:80]}")
+    try:
+        await up.send(json.dumps({"type": "response.cancel"}))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await up.send(json.dumps({"type": "speech_text_buffer.commit", "text": reply}, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await _send_json(CLIENTS.get(cid, {}).get("client"), {"type": "reply_done", "text": reply})
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await asyncio.to_thread(CL.record_turn, text, reply, "voice", "dive")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _voice_quick(up, text: str, q: dict, cid: str) -> None:
+    """语音快速通道（云端 Seeduplex 那条路）：确定口令不进模型，本地当场做完，再让它念一句结果。"""
+    import laap_dive_actions as ACT  # noqa: PLC0415
+
+    try:
+        res = await asyncio.to_thread(ACT.do, q)
+    except Exception as exc:  # noqa: BLE001
+        res = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    try:
+        reply = ACT.reply_for(q, res)
+    except Exception:  # noqa: BLE001
+        reply = "好了。"
+    _log("quick", f"{cid} {text!r} → {q} ok={res.get('ok')}")
+    try:  # 压掉模型那轮（它不知道本地已经做完了，让它再答一遍就是双份）
+        await up.send(json.dumps({"type": "response.cancel"}))
+    except Exception:  # noqa: BLE001
+        pass
+    try:  # 直接指定它要念的话
+        await up.send(json.dumps({"type": "speech_text_buffer.commit", "text": reply}, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import laap_dive_chatlog as CL  # noqa: PLC0415
+        await asyncio.to_thread(CL.record_turn, text, reply, "voice", "dive")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import laap_dive_nerve as NV  # noqa: PLC0415
+        NV.event("dive.say", kind="voice_quick", reply_chars=len(reply))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def handle(client) -> None:
     cid = uuid.uuid4().hex[:6]
     key = _api_key()
@@ -588,25 +774,48 @@ async def handle(client) -> None:
         await _send_json(client, {"type": "error", "stage": "key", "message": "没有 API key（_state/seed3-voice.key）"})
         return
 
-    try:
-        up = await connect(UPSTREAM, additional_headers={"X-Api-Key": key}, open_timeout=10,
-                           max_size=8 * 1024 * 1024, ping_interval=None, proxy=None)
-    except Exception as exc:  # noqa: BLE001
-        _log("up", f"{cid} 连上游失败 {type(exc).__name__}: {exc}")
-        if eng == "auto":
+    up = None
+    rt = False
+    if rt_available():
+        try:
+            up = await connect(RT_URL, additional_headers={"X-Api-Key": key}, open_timeout=10,
+                               max_size=8 * 1024 * 1024, ping_interval=None, proxy=None)
+            rt = True
+            _log("up", f"{cid} 走 Seed-Realtime（带眼睛，模型 {RT_MODEL}）")
+        except Exception as exc:  # noqa: BLE001
+            _why = f"{type(exc).__name__}: {str(exc)[:160]}"
             try:
-                import laap_dive_localvoice as LV  # noqa: PLC0415
-                if LV.available():
-                    _log("up", f"{cid} 云端连不上 → 走本地语音兑底")
-                    await local_session(client, cid)
-                    return
+                import laap_dive_video as _V2  # noqa: PLC0415
+                _V2.rt_block(600, _why)
             except Exception:  # noqa: BLE001
                 pass
-        await _send_json(client, {"type": "error", "stage": "connect", "message": f"{type(exc).__name__}: {exc}"})
-        return
+            _log("up", f"{cid} Seed-Realtime 连不上（{_why}）→ 退回 Seeduplex（10 分钟不再试）")
+            try:
+                await _send_json(client, {"type": "notice", "stage": "realtime",
+                                          "message": "实时视频（Seed-Realtime）没开通，先用纯语音 Seeduplex"})
+            except Exception:  # noqa: BLE001
+                pass
+            up = None
+    if up is None:
+        try:
+            up = await connect(UPSTREAM, additional_headers={"X-Api-Key": key}, open_timeout=10,
+                               max_size=8 * 1024 * 1024, ping_interval=None, proxy=None)
+        except Exception as exc:  # noqa: BLE001
+            _log("up", f"{cid} 连上游失败 {type(exc).__name__}: {exc}")
+            if eng == "auto":
+                try:
+                    import laap_dive_localvoice as LV  # noqa: PLC0415
+                    if LV.available():
+                        _log("up", f"{cid} 云端连不上 → 走本地语音兑底")
+                        await local_session(client, cid)
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+            await _send_json(client, {"type": "error", "stage": "connect", "message": f"{type(exc).__name__}: {exc}"})
+            return
 
     _log("conn", f"{cid} browser connected → upstream opened")
-    state = {"ready": False, "pending": [], "last_state": "", "t0": time.monotonic()}
+    state = {"ready": False, "pending": [], "last_state": "", "t0": time.monotonic(), "rt": rt}
     closed = asyncio.Event()
     CLIENTS[cid] = {"client": client, "up": up, "state": state}
 
@@ -687,6 +896,16 @@ async def handle(client) -> None:
                 if t == "session.created":
                     state["ready"] = True
                     await to_client({"type": "ready", "session": (ev.get("session") or {}).get("id")})
+                    if state.get("rt"):
+                        # 带眼睛：起帧泵（变帧才发、≤2fps）
+                        try:
+                            import laap_dive_video as _V  # noqa: PLC0415
+                            pump = _V.FramePump(up.send, cid)
+                            state["pump"] = pump
+                            state["vid"] = asyncio.create_task(pump.run())
+                            await to_client({"type": "video", "on": True})
+                        except Exception as exc:  # noqa: BLE001
+                            _log("video", f"{cid} 帧泵起不来：{type(exc).__name__}: {exc}")
                     for chunk in state["pending"]:
                         await up.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode()}))
                     state["pending"].clear()
@@ -708,7 +927,18 @@ async def handle(client) -> None:
                         pass
                     await to_client({"type": "transcript", "text": str(ev.get("text") or ""), "final": True})
                     state["last_user"] = str(ev.get("text") or "")
-                    await set_state("thinking")
+                    _qq = None
+                    try:  # 语音快速通道：音量/静音/切标签/滚动这类确定口令不进模型
+                        import laap_dive_actions as _ACT3  # noqa: PLC0415
+                        _qq = _ACT3.try_quick(str(ev.get("text") or ""))
+                    except Exception:  # noqa: BLE001
+                        _qq = None
+                    if _qq is not None:
+                        asyncio.create_task(_voice_quick(up, str(ev.get("text") or ""), _qq, cid))
+                    elif _is_pointer_ask(str(ev.get("text") or "")):
+                        asyncio.create_task(_pointer_quick(up, str(ev.get("text") or ""), cid))
+                    else:
+                        await set_state("thinking")
                 elif t == "conversation.item.input_audio_transcription.failed":
                     await to_client({"type": "error", "stage": "asr", "message": str(ev.get("message") or "asr failed")})
                     await set_state("listening")
@@ -760,13 +990,25 @@ async def handle(client) -> None:
             closed.set()
 
     try:
-        await up.send(json.dumps(session_create(), ensure_ascii=False))
+        await up.send(json.dumps(session_create(realtime=rt), ensure_ascii=False))
         a = asyncio.create_task(from_browser())
         b = asyncio.create_task(from_upstream())
         await closed.wait()
         for task in (a, b):
             task.cancel()
         await asyncio.gather(a, b, return_exceptions=True)
+        _pk = state.get("pump")
+        if _pk is not None:
+            _pk.stop.set()
+        _vt = state.get("vid")
+        if _vt is not None:
+            _vt.cancel()
+            try:
+                await _vt
+            except Exception:  # noqa: BLE001
+                pass
+        if _pk is not None:
+            _log("video", f"{cid} 帧泵停：{json.dumps(_pk.stats, ensure_ascii=False)[:300]}")
     finally:
         try:
             await up.send(json.dumps({"type": "session.close"}))
@@ -802,6 +1044,26 @@ async def main() -> None:
     brain = BRAIN.SlowBrain(on_event=_on_task_event)
     brain.start()
     DT.set_brain(brain)
+    # 代码引擎（常驻 PI RPC 会话）：完成后走同一条事件道推给客户端 + 念出来
+    try:
+        import laap_dive_code as _CODE  # noqa: PLC0415
+        _CODE.set_hook(_on_task_event)
+        import threading as _th  # noqa: PLC0415
+
+        def _warm_code() -> None:
+            try:
+                _CODE.engine().start()
+            except Exception as exc:  # noqa: BLE001
+                _log("code", f"预热失败：{type(exc).__name__}: {exc}")
+
+        _th.Thread(target=_warm_code, name="code-warm", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001
+        _log("boot", f"代码引擎没挂上：{type(exc).__name__}: {exc}")
+    try:
+        import laap_dive_batch as _BATCH  # noqa: PLC0415
+        _BATCH.set_notifier(_on_task_event)   # 并行批次做完也广播给客户端
+    except Exception:  # noqa: BLE001
+        pass
     # 主动观察：看着屏幕，该说话时说一句（没人连着客户端时只耗着不抓屏）
     try:
         import laap_dive_proactive as PROACTIVE  # noqa: PLC0415

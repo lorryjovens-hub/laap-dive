@@ -6,7 +6,12 @@
     <link rel="icon" href="./laap-icon.png" />
     <title>Skydive Ball</title>
     <style>
-      html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+      /* 这一页住在 WPF + WebView2 的透明窗口里（app/skydive_ball.py）。
+         WPF 的 AllowsTransparency + WebView2 的 DefaultBackgroundColor=Transparent 才是真透明：
+         页面不铺底色 → 球与面板之外直接透出桌面。
+         （旧 WinForms/pywebview 那条路不支持 alpha，只能铺一层深色底，看着就是个方块。） */
+      html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+      #root { background: transparent; }
     </style>
   </head>
   <body>

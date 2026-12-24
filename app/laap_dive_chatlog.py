@@ -29,7 +29,7 @@ STATE = Path(os.environ.get("LAAP_DIVE_STATE_DIR") or (HERE / "_state"))
 LOG_FILE = Path(os.environ.get("LAAP_DIVE_CHATLOG") or (STATE / "chat-log.jsonl"))
 
 _LOCK = threading.Lock()
-VALID_SOURCES = ("voice", "typed", "proactive", "device", "screen", "system")
+VALID_SOURCES = ("voice", "typed", "proactive", "device", "screen", "system", "task", "lumen")
 MAX_TEXT = 4000  # 单条上限；太长的正文截断后保留头尾（日历只做预览，全文在记忆库里）
 
 

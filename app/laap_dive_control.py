@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional
 import laap_dive_settings as S
 
 HERE = Path(__file__).resolve().parent
-STATE = HERE / "_state"
+STATE = Path(os.environ.get("LAAP_DIVE_STATE_DIR") or (HERE / "_state"))
 GEN_DIR = Path(os.environ.get("LAAP_DIVE_GEN_DIR") or (STATE / "dive-generated"))
 SHOT_DIR = Path(os.environ.get("LAAP_DIVE_SHOT_DIR") or (STATE / "dive-shots"))
 HOST, PORT = "127.0.0.1", int(os.environ.get("LAAP_DIVE_CONTROL_PORT", "8815"))
@@ -160,6 +160,16 @@ class _Handler(BaseHTTPRequestHandler):
                 p = ST.annotate(deep=deep)
                 ok = str(p).lower().endswith((".png", ".jpg", ".jpeg"))
                 return self._send(200, {"ok": ok, "path": p if ok else "", "text": p})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/open", "/api/open"):
+            # 设置页里的「去申请」按钮：用系统浏览器打开申请页
+            url = str(body.get("url") or "").strip()
+            if not url.lower().startswith(("http://", "https://")):
+                return self._send(400, {"ok": False, "error": "只开 http/https 链接"})
+            try:
+                os.startfile(url)  # noqa: S606
+                return self._send(200, {"ok": True, "url": url})
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         if u.path in ("/proactive/config", "/api/proactive/config"):
