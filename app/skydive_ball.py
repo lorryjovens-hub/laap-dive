@@ -270,6 +270,13 @@ def main() -> int:
             win.Left = b.st["x"]
             win.Top = b.st["y"]
             b.win = win
+            try:  # 窗口/任务栏图标 = 桌面 logo（web/laap-icon.ico）
+                from System.Windows.Media.Imaging import BitmapFrame  # noqa: PLC0415
+                _ico = HERE.parent / "web" / "laap-icon.ico"
+                if _ico.exists():
+                    win.Icon = BitmapFrame.Create(_ico.as_uri())
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
 
             wv = WV2Wpf.WebView2()
             try:

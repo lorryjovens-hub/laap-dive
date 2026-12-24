@@ -205,8 +205,30 @@ def cmd_stop() -> int:
     return 0 if ok else 1
 
 
+def _pid_image(pid: int) -> str:
+    """进程的 exe 路径（拿不到返回空）。用来防 PID 复用：旧 ball 的 pid 可能被别的进程（比如 node.exe）捡走。"""
+    try:
+        import ctypes  # noqa: PLC0415
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ""
+        buf = ctypes.create_unicode_buffer(520)
+        size = ctypes.c_ulong(520)
+        ok = k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+        k32.CloseHandle(h)
+        return buf.value if ok else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _ball_alive(pids: dict) -> bool:
-    return _pid_alive(int(pids.get("ball") or 0))
+    """球还活着：pid 活着 **且** 还是那个 pythonw（PID 被复用成 node.exe 时不算）。"""
+    pid = int(pids.get("ball") or 0)
+    if not _pid_alive(pid):
+        return False
+    img = _pid_image(pid).lower()
+    return (not img) or ("python" in img)
 
 
 def cmd_start(no_ball: bool = False, browser_fallback: bool = True) -> int:

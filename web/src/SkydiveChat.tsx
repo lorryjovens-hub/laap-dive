@@ -1157,7 +1157,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       } catch {
         /* ignore */
       }
-      setCfgMsg("已保存，下一轮对话生效");
+      setCfgMsg("已保存并生效（语音会话会自动重连）");
     } catch (e) {
       setCfgMsg("没保存上：" + (e instanceof Error ? e.message : "控制口不可达"));
     } finally {
@@ -1526,7 +1526,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             <div className="skc-set-hint" data-rt={rtOk ? "ok" : "blocked"}>
               {rtOk
                 ? "屏幕帧（≤2fps，画面变了才发）进同一条语音会话；眼睛就在模型里"
-                : "未开通 / 被拒（45000030）：现在自动退回纯语音 Seeduplex；去豆包控制台开通「端到端实时音视频通话」后重启网关即生效"}
+                : "未开通 / 被拒（45000030）：现在自动退回纯语音 Seeduplex；用上面「语音 Key」自己的 key 去豆包控制台开通「端到端实时音视频通话」后即生效"}
             </div>
             <div className="skc-seg" role="radiogroup" aria-label="实时视频开关" data-seg="rt-video">
               {[{ k: true, label: "开" }, { k: false, label: "关" }].map((o) => (
@@ -1709,11 +1709,21 @@ export default function SkydiveChat(props: SkydiveChatProps) {
                 data-set="vokey"
                 type="password"
                 value={voiceKey}
-                placeholder={cfgMeta?.voice?.has_key ? "已保存（留空不改）" : "填 Seeduplex 语音 key"}
+                placeholder={cfgMeta?.voice?.has_key ? "已保存（留空不改）" : "填自己的火山语音 API Key"}
                 onChange={(e) => setVoiceKey(e.target.value)}
                 spellCheck={false}
               />
             </label>
+            <div className="skc-set-hint" data-volc-key="">
+              <button
+                type="button"
+                className="skc-link"
+                onClick={() => openExt("https://console.volcengine.com/speech/new/setting/apikeys?projectName=default")}
+              >
+                去火山控制台申请自己的 Key ↗
+              </button>
+              　语音（Seeduplex）和视频流（Seed-Realtime）共用这一个 Key，每一台填自己的。
+            </div>
             <div className="skc-set-sub">视觉模型</div>
             <div className="skc-chips" role="group" aria-label="多模态模型渠道">
               {VISION_PROVIDERS.map((p) => (

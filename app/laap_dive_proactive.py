@@ -65,6 +65,8 @@ def cfg() -> Dict[str, Any]:
         over = (S.load().get("proactive") or {})
         if isinstance(over, dict):
             d.update({k: v for k, v in over.items() if k in DEFAULTS})
+        if not S.enabled("proactive"):  # 能力开关里的「主动观察」总闸（之前只认 proactive.enabled，那个开关等于摆设）
+            d["enabled"] = False
         return d
     except Exception:  # noqa: BLE001
         return dict(DEFAULTS)

@@ -28,15 +28,15 @@ Section "LAAP-dive"
   WriteUninstaller "$INSTDIR\LAAP-dive-uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\LAAP-dive"
-  CreateShortCut "$SMPROGRAMS\LAAP-dive\LAAP-dive.lnk" "$INSTDIR\python\pythonw.exe" '"$INSTDIR\launcher.py" start' "$INSTDIR\web\laap-icon.png"
-  CreateShortCut "$DESKTOP\LAAP-dive.lnk" "$INSTDIR\python\pythonw.exe" '"$INSTDIR\launcher.py" start' "$INSTDIR\web\laap-icon.png"
+  CreateShortCut "$SMPROGRAMS\LAAP-dive\LAAP-dive.lnk" "$INSTDIR\python\pythonw.exe" '"$INSTDIR\launcher.py" start' "$INSTDIR\web\laap-icon.ico"
+  CreateShortCut "$DESKTOP\LAAP-dive.lnk" "$INSTDIR\python\pythonw.exe" '"$INSTDIR\launcher.py" start' "$INSTDIR\web\laap-icon.ico"
   CreateShortCut "$SMPROGRAMS\LAAP-dive\卸载 LAAP-dive.lnk" "$INSTDIR\LAAP-dive-uninstall.exe"
 
   WriteRegStr HKCU "Software\LAAP\LAAP-dive" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "LAAP-dive"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "LAAP"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\web\laap-icon.png"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\web\laap-icon.ico"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\LAAP-dive-uninstall.exe"'
   WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\LAAP-dive-uninstall.exe" /S'

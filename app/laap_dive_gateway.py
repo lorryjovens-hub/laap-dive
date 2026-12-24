@@ -88,6 +88,30 @@ CLIENTS: dict = {}
 _LOOP = None  # 网关的 asyncio loop（慢脑的回调来自后台线程，要用它切回来）
 
 
+def kick_clients(reason: str = "settings") -> None:
+    """设置保存后把在线语音会话断开（页面会自动重连 → 新的 session.create 带新配置）。
+
+    控制口的 /config 跑在后台线程，所以用 run_coroutine_threadsafe 切回网关 loop。
+    """
+    async def _go() -> None:
+        for _cid, c in list(CLIENTS.items()):
+            try:
+                await c["client"].close(1012, reason)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await c["up"].close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    if _LOOP is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_go(), _LOOP)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _speakable(text: str, limit: int = 70) -> str:
     """把给眼睛看的结论压成能念的：去路径、去换行、截断。"""
     import re as _re
@@ -1114,6 +1138,8 @@ async def main() -> None:
 
         try:
             _log("control", "控制口：" + CONTROL.start(_status))
+            # 设置保存 → 踢一下在线会话：页面 0.4s 后自动重连，新的 session.create 带新配置（音色/风格/能力开关…）
+            CONTROL.set_on_save(lambda _patch: kick_clients("settings"))
         except Exception as exc:  # noqa: BLE001
             _log("control", f"控制口起不来（不影响语音）：{type(exc).__name__}: {exc}")
         await asyncio.Future()

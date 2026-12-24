@@ -30,6 +30,15 @@ HOST, PORT = "127.0.0.1", int(os.environ.get("LAAP_DIVE_CONTROL_PORT", "8815"))
 
 _ALLOW_MEDIA_DIRS = [GEN_DIR.resolve(), SHOT_DIR.resolve()]
 
+# POST /config 存完之后的回调（网关注册：踢一下在线会话，让新设置立刻生效）
+_ON_SAVE: Optional[Callable[[dict], None]] = None
+
+
+def set_on_save(fn: Optional[Callable[[dict], None]]) -> None:
+    """注册「设置刚保存」的回调（网关在启动时挂上）。"""
+    global _ON_SAVE
+    _ON_SAVE = fn
+
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "LAAPDiveControl/1.0"
@@ -128,6 +137,12 @@ class _Handler(BaseHTTPRequestHandler):
                 S.save(patch)
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            # 存完立刻生效：让网关把在线语音会话踢一下（页面会自动重连，新的 session.create 就带新配置）
+            try:
+                if _ON_SAVE is not None:
+                    _ON_SAVE(patch)
+            except Exception:  # noqa: BLE001
+                pass
             return self._send(200, {"ok": True, **S.public_view()})
         if u.path in ("/tool", "/api/tool"):
             name = str(body.get("name") or "")
