@@ -47,6 +47,11 @@ LAAP-dive 是 LAAP 数字生命体（Aris）在 Windows 桌面上的一个**身�
 - **`:8815`** 控制口（`/config` `/status` `/tool` `/say` `/history/*` `/screen/*` `/proactive` `/media` `/research` `/stage` `/media/upload` …）
 - **`:8812`** 静态页（`web/dist`，`skydive-ball.html` / `skydive-chat-demo.html`）
 
+> 本地鉴权（0.4.0 起）：控制口与网关的 WS 都要令牌 —— `<STATE>/dive-token.txt`（首次启动自动生成）。
+> 前端由悬浮球窗口打开时 URL 上带 `?token=`，之后的 fetch 走 `X-Dive-Token`、WS 走 `?token=`。
+> 手动调接口：`curl -H "X-Dive-Token: $(cat ~/.laap/dive/dive-token.txt)" http://127.0.0.1:8815/status`。
+> `/ping`、`/health` 仍公开（launcher 探活用）。`LAAP_DIVE_NO_AUTH=1` 仅供排障。
+
 ## 快速开始（开发）
 
 前置：Python 3.11+（建议用自带运行时或 venv），Node 20+（仅前端构建）。
