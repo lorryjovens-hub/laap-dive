@@ -146,7 +146,7 @@ def _cands(role: str = "brain", model: str = "") -> List[Dict[str, str]]:
 
 
 def _chat(messages: List[Dict[str, Any]], max_tokens: int = 2000, temperature: float = 0.45,
-          model: str = "", timeout: float = 180.0, _retry: bool = True) -> Dict[str, Any]:
+          model: str = "", timeout: float = 180.0, _tries: int = 0) -> Dict[str, Any]:
     """一次非流式补全：顺着候选链试，返回 {"text","model","usage","ms"}；全失败抛 RuntimeError。
 
     带了思考过程的模型，completion 额度包括 reasoning tokens：额度给少了会 finish=length 且 content 为空。
@@ -177,9 +177,9 @@ def _chat(messages: List[Dict[str, Any]], max_tokens: int = 2000, temperature: f
             txt = str(m.get("content") or "").strip()
             if not txt:
                 fr = ch.get("finish_reason")
-                if fr == "length" and _retry and int(max_tokens) < 12000:
-                    return _chat(messages, max_tokens=min(12000, int(max_tokens) * 2),
-                                 temperature=temperature, model=model, timeout=timeout, _retry=False)
+                if fr == "length" and _tries < 2 and int(max_tokens) < 16000:
+                    return _chat(messages, max_tokens=min(16000, int(max_tokens) * 2),
+                                 temperature=temperature, model=model, timeout=timeout, _tries=_tries + 1)
                 err = f"{c['source']}:{c['model']} 空回复（finish={fr}）"
                 continue
             return {"text": txt, "model": c["model"], "usage": d.get("usage") or {},
@@ -627,18 +627,20 @@ def _critique(ws: WorkSet, model: str = "") -> Dict[str, Any]:
         "· 缺最强反方，或反方被写成稻草人\n"
         "· 证据与论点不匹配（引文并不支持那句论断）\n"
         "· 该补而未补的关键事实（给出应补的检索词）\n\n"
-        "只输出一个 JSON 对象：\n"
-        '{"score": 0-10,"verdict": "一句话总评",'
-        '"issues": [{"section": 节号(1基),"severity":"high|mid|low","problem": "…","fix": "怎么改"}],'
-        '"extra_queries": ["需补证的检索词 0-3 个"]}'
+        "你只输出一个 JSON 对象（不要解释、不要代码围栏）：\n"
+        '{"score": 0-10,"verdict": "一句话总评（≤60 字）",'
+        '"issues": [{"section": 节号(1基),"severity":"high|mid|low","problem": "≤50 字","fix": "≤50 字"}],'
+        '"extra_queries": ["需补证的检索词 0-2 个"]}\n'
+        "issues 最多 6 条，只留最硬的。\n"
     )
     try:
         r = _chat([{"role": "system", "content": SCHOLAR},
                    {"role": "user", "content": prompt}],
-                  max_tokens=2200, temperature=0.2, model=model, timeout=180)
+                  max_tokens=4000, temperature=0.2, model=model, timeout=240)
         d = _extract_json(r["text"]) or {}
     except Exception as exc:  # noqa: BLE001
-        return {"score": None, "verdict": f"审稿没跑成（{type(exc).__name__}）", "issues": [], "extra_queries": []}
+        return {"score": None, "verdict": f"审稿没跑成（{_snip(str(exc), 120)}）", "issues": [],
+                "extra_queries": []}
     sc = d.get("score")
     try:
         sc = float(sc)
