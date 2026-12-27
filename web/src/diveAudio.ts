@@ -25,13 +25,15 @@ class DivePlayer extends AudioWorkletProcessor {
     this.queued = 0;      // 已排队样本数
     this.playing = false;
     this.underruns = 0;
-    this.pre = Math.round(sampleRate * 0.08);   // 80ms 预缓冲
+    this.basePre = Math.round(sampleRate * 0.08);   // 80ms 预缓冲
+    this.pre = this.basePre;                       // 自适应预缓冲：断粮就长（抗抖动），稳定久了就缩（降延迟）
+    this.good = 0;
     this.port.onmessage = (e) => {
       const d = e.data;
       if (!d) return;
       if (d.type === 'push') { this.q.push(d.samples); this.queued += d.samples.length; }
-      else if (d.type === 'flush') { this.q = []; this.off = 0; this.queued = 0; this.playing = false; this.port.postMessage({ type: 'flushed' }); }
-      else if (d.type === 'stats') this.port.postMessage({ type: 'stats', queued: this.queued, underruns: this.underruns, playing: this.playing });
+      else if (d.type === 'flush') { this.q = []; this.off = 0; this.queued = 0; this.playing = false; this.pre = this.basePre; this.good = 0; this.port.postMessage({ type: 'flushed' }); }
+      else if (d.type === 'stats') this.port.postMessage({ type: 'stats', queued: this.queued, underruns: this.underruns, playing: this.playing, preMs: Math.round((this.pre / sampleRate) * 1000) });
     };
   }
   process(inputs, outputs) {
@@ -53,8 +55,14 @@ class DivePlayer extends AudioWorkletProcessor {
     if (i < out.length) {
       // 断粮：这一块剩下的部分只能是静音；记一笔，然后回预缓冲状态等下一段
       this.underruns += 1;
-      this.port.postMessage({ type: 'underrun', ms: Math.round(((out.length - i) / sampleRate) * 1000) });
+      this.pre = Math.min(Math.round(sampleRate * 0.5), Math.round(this.pre * 1.6));   // 抗抖动：Buffer 长一点
+      this.good = 0;
+      this.port.postMessage({ type: 'underrun', ms: Math.round(((out.length - i) / sampleRate) * 1000), preMs: Math.round((this.pre / sampleRate) * 1000) });
       this.playing = false;
+    } else {
+      // 这一块吐满了：连续稳定 20 次（≈几百 ms）才缓慢收回预缓冲，避免来回振荡
+      this.good += 1;
+      if (this.good >= 20) { this.good = 0; if (this.pre > this.basePre) this.pre = Math.max(this.basePre, Math.round(this.pre * 0.92)); }
     }
     return true;
   }

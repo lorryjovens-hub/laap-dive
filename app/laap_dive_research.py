@@ -277,6 +277,15 @@ def _html_to_text(html: str) -> str:
 def _fetch_text(url: str, timeout: float = 7.0, limit: int = 6000) -> str:
     if not url or not url.startswith(("http://", "https://")):
         return ""
+    # ① DeepSeek Web Fetch：直接回 markdown，干净、不被反爬拦（1s 内）。开 dssearch 才走
+    try:
+        import laap_dive_ds as _DS  # noqa: PLC0415
+        if _DS.enabled("dssearch", True):
+            _t = _DS.fetch_text(url, limit=limit, timeout=max(12.0, timeout + 8))
+            if _t and len(_t) >= 120:
+                return _t[:limit].strip()
+    except Exception:  # noqa: BLE001
+        pass
     try:
         r = _http().get(url, timeout=(3.0, timeout))
         ctype = (r.headers.get("Content-Type") or "").lower()
@@ -845,6 +854,11 @@ def run(question: str, depth: str = "standard", model: str = "", tid: Optional[s
             import laap_dive_chatlog as CL  # noqa: PLC0415
             CL.record_turn(q, f"【研究稿·{ws.title}】{_snip(abstract or ws.thesis or doc, 300)}",
                            source="research", session="dive")
+            try:
+                CL.research_record(tid, q, ws.title, str(depth or "standard"), meta["words"],
+                                   crit.get("score"), str(path))
+            except Exception:  # noqa: BLE001
+                pass
         except Exception:  # noqa: BLE001
             pass
         payload = {"type": "research_done", "id": tid, "title": ws.title, "path": str(path),

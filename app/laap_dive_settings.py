@@ -35,6 +35,8 @@ DEFAULTS: Dict[str, Any] = {
         "hana": True,     # Hana 会话
         "pi": True,       # LAAP-PI coding agent
         "proactive": True,  # 主动观察（看屏幕，该说话时说一句）
+        "dssearch": True,   # DeepSeek 官方搜索/抓取 API（web_search / web_fetch / 研究取证）；关 → 回旧 scraping
+        "dsmedia": False,   # OCR / ASR / TTS 走 DeepSeek 官方（默认关：本地已有 SenseVoice/本地 TTS）
     },
     "vision": {"base": "https://api.deepseek.com/v1", "model": "deepseek-flash", "api_key": ""},
     # 语音：engine = auto(云端优先，连不上自动转本地) / cloud(只云端 Seeduplex) / local(只用本机 :8762)
@@ -63,6 +65,8 @@ DEFAULTS: Dict[str, Any] = {
     "research": {"depth": "standard", "model": "deepseek-v4-pro", "voice_clip": False},
     # 无边框舞台（skydive_stage）：在屏幕上直接放图/视频/录音（无标题栏、无边框、圆角带柔影）
     "stage": {"enabled": True, "topmost": True, "size": 760, "radius": 18},
+    # 热加载：app/*.py 或 web/dist 变了 → 模块热重载 / 自退出由 launcher 拉起
+    "hot": {"enabled": True},
 }
 
 _LOCK = threading.Lock()
@@ -221,6 +225,7 @@ def public_view() -> Dict[str, Any]:
         "code": _code_public(d),
         "research": dict(d.get("research") or {}),
         "stage": dict(d.get("stage") or {}),
+        "hot": dict(d.get("hot") or {}),
     }
 
 

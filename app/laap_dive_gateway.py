@@ -1117,6 +1117,11 @@ async def main() -> None:
         _EV.set_pusher(_on_push)   # 研究成稿 / 上屏回执 等任意事件 → WS 广播
     except Exception:  # noqa: BLE001
         pass
+    try:
+        import laap_dive_hot as _HOT  # noqa: PLC0415
+        _HOT.start()               # 热加载：app/*.py 或 web/dist 变了 → 热重载/自重启
+    except Exception as exc:  # noqa: BLE001
+        _log("hot", f"热加载没起来：{type(exc).__name__}: {exc}")
     brain = BRAIN.SlowBrain(on_event=_on_task_event)
     brain.start()
     DT.set_brain(brain)

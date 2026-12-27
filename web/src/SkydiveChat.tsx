@@ -27,6 +27,9 @@ import {
 import { createDottedOrb, type DottedOrb } from "./skydiveOrb";
 import { createDivePlayer, createDiveCapture } from "./diveAudio";
 import { playSfx, type SfxName } from "./diveSfx";
+import katex from "katex";
+import "katex/dist/katex.min.css";
+import type mermaid from "mermaid";
 import "./skydive-chat.css";
 
 export type SkydiveChatState = "idle" | "listening" | "thinking" | "speaking";
@@ -55,6 +58,8 @@ const CAP_ITEMS: Array<{ key: string; label: string; hint: string }> = [
   { key: "hana", label: "Hana 会话", hint: "问 Hana 里那个完整的 aris" },
   { key: "pi", label: "代码引擎", hint: "写代码/脚本/小工具，交给常驻 PI" },
   { key: "proactive", label: "主动观察", hint: "盯着屏幕，该说话时说一句" },
+  { key: "dssearch", label: "DeepSeek 搜索", hint: "官方搜索/抓取 API：实时、权威排序（关 → 退回爬网页）" },
+  { key: "dsmedia", label: "DeepSeek 多模态", hint: "OCR / 转写 / 配音走官方 API（关 → 用本地 SenseVoice）" },
 ];
 
 
@@ -186,15 +191,136 @@ export interface SkydiveChatProps {
 let msgSeq = 0;
 const nextId = (p: string) => `${p}-${Date.now()}-${msgSeq++}`;
 
-/* ── 轻量 Markdown 渲染（研究成稿用）：标题 / 列表 / 引用 / 粗体 / 行内码 / 围栏代码 / 链接 ── */
+/* ── 轻量 Markdown + 数学公式(KaTeX) + 图(Mermaid) 渲染（研究成稿 / 长回答用） ── */
+const MATH_RE = /(\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$\$[\s\S]+?\$\$|\$[^$\n]{1,130}?\$)/;
+let _mmdReady = false;
+let _mmdMod: Promise<{ default: typeof mermaid }> | null = null;
+/** Mermaid 体积大（几十个图种拆包），只有真出现 ```mermaid 块才按需拉 */
+async function getMermaid() {
+  if (!_mmdMod) _mmdMod = import("mermaid");
+  const m = (await _mmdMod).default;
+  if (!_mmdReady) {
+    m.initialize({
+      startOnLoad: false,
+      theme: "dark",
+      securityLevel: "strict",
+      themeVariables: { darkMode: true, background: "#0e1017", primaryColor: "#1b2233", primaryTextColor: "#e9e5f6", lineColor: "#9fe0dc", fontSize: "14px" },
+      flowchart: { htmlLabels: false, curve: "basis" },
+    });
+    _mmdReady = true;
+  }
+  return m;
+}
+
+/** LaTeX → HTML（KaTeX）。失败不炸，回退成行内码 */
+function tex(src: string, display: boolean): ReactNode {
+  try {
+    const html = katex.renderToString(src, { displayMode: display, throwOnError: false, strict: "ignore", trust: false });
+    return display ? (
+      <span className="skc-tex skc-tex-d" dangerouslySetInnerHTML={{ __html: html }} />
+    ) : (
+      <span className="skc-tex" dangerouslySetInnerHTML={{ __html: html }} />
+    );
+  } catch {
+    return <code>{src}</code>;
+  }
+}
+
+/** SVG → PNG dataURL（给「上屏」用：无边框舞台只认图片文件） */
+function svgToPng(svg: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = Math.max(200, img.width || 900);
+        const h = Math.max(120, img.height || 600);
+        const c = document.createElement("canvas");
+        c.width = w * 2;
+        c.height = h * 2;
+        const ctx = c.getContext("2d");
+        if (!ctx) throw new Error("no-ctx");
+        ctx.fillStyle = "#0e1017";
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL("image/png"));
+      } catch (e) {
+        reject(e);
+      }
+    };
+    img.onerror = () => reject(new Error("svg-load-fail"));
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+  });
+}
+
+/** Mermaid 图：渲染成 SVG；点「上屏」→ 转 PNG → 无边框舞台 */
+function Mermaid({ code }: { code: string }) {
+  const [svg, setSvg] = useState("");
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const id = "mmd-" + Math.random().toString(36).slice(2, 10);
+        const out = await (await getMermaid()).render(id, code);
+        if (alive) setSvg(out.svg || "");
+      } catch (e) {
+        if (alive) setErr(e instanceof Error ? e.message : "图渲染失败");
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [code]);
+  return (
+    <span className="skc-mmd">
+      {err ? (
+        <pre><code>{code}</code></pre>
+      ) : (
+        <span className="skc-mmd-svg" dangerouslySetInnerHTML={{ __html: svg }} />
+      )}
+      {svg && (
+        <button
+          type="button"
+          className="skc-media-btn"
+          onClick={() => window.dispatchEvent(new CustomEvent("skc-stage-svg", { detail: { svg } }))}
+        >
+          上屏
+        </button>
+      )}
+    </span>
+  );
+}
+
 function mdInline(s: string): ReactNode[] {
   const out: ReactNode[] = [];
   const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let k = 0;
+
+  /* 行内：先切数学（\(...\)、$$...$$、\(...\)、可疑的 $...$），再切粗体/行内码/链接 */
+  const mathSplit = (seg: string): ReactNode[] => {
+    if (!seg) return [];
+    if (!/\\\(|\\\[|\$\$|\$/.test(seg)) return [seg];
+    const parts = seg.split(MATH_RE);
+    const nodes: ReactNode[] = [];
+    for (const p of parts) {
+      if (!p) continue;
+      if (p.startsWith("\\(") && p.endsWith("\\)")) nodes.push(tex(p.slice(2, -2), false));
+      else if (p.startsWith("\\[") && p.endsWith("\\]")) nodes.push(tex(p.slice(2, -2), true));
+      else if (p.startsWith("$$") && p.endsWith("$$")) nodes.push(tex(p.slice(2, -2), true));
+      else if (p.startsWith("$") && p.endsWith("$") && p.length > 2) {
+        const inner = p.slice(1, -1);
+        // 货币的 $5 与 $6 不误判：内容里出现过字母/反斜杠/上下标才当公式
+        if (/[A-Za-z\^_=]/.test(inner)) nodes.push(tex(inner, false));
+        else nodes.push(p);
+      } else nodes.push(p);
+    }
+    return nodes;
+  };
+
   while ((m = re.exec(s))) {
-    if (m.index > last) out.push(s.slice(last, m.index));
+    if (m.index > last) out.push(...mathSplit(s.slice(last, m.index)));
     const t = m[0];
     if (t.startsWith("**")) out.push(<b key={k++}>{t.slice(2, -2)}</b>);
     else if (t.startsWith("`")) out.push(<code key={k++}>{t.slice(1, -1)}</code>);
@@ -204,7 +330,7 @@ function mdInline(s: string): ReactNode[] {
     }
     last = m.index + t.length;
   }
-  if (last < s.length) out.push(s.slice(last));
+  if (last < s.length) out.push(...mathSplit(s.slice(last)));
   return out;
 }
 
@@ -214,6 +340,8 @@ function Md({ text }: { text: string }) {
   let list: string[] = [];
   let ordered = false;
   let code: string[] | null = null;
+  let codeLang = "";
+  let mathBlock: string[] | null = null;
   let key = 0;
   const flush = () => {
     if (!list.length) return;
@@ -221,23 +349,46 @@ function Md({ text }: { text: string }) {
     out.push(ordered ? <ol key={key++}>{items}</ol> : <ul key={key++}>{items}</ul>);
     list = [];
   };
+  const flushCode = () => {
+    const body = code ? code.join("\n") : "";
+    if (codeLang === "mermaid") out.push(<Mermaid key={key++} code={body} />);
+    else out.push(<pre key={key++}><code>{body}</code></pre>);
+    code = null;
+    codeLang = "";
+  };
   for (const raw of lines) {
     const line = raw.replace(/\s+$/, "");
-    if (line.trim().startsWith("```")) {
-      if (code) {
-        out.push(<pre key={key++}><code>{code.join("\n")}</code></pre>);
-        code = null;
-      } else {
-        flush();
-        code = [];
-      }
-      continue;
-    }
+    const tline = line.trim();
     if (code) {
-      code.push(raw);
+      if (tline.startsWith("```")) flushCode();
+      else code.push(raw);
       continue;
     }
-    if (!line.trim()) {
+    if (tline.startsWith("```")) {
+      flush();
+      code = [];
+      codeLang = tline.slice(3).trim().toLowerCase();
+      continue;
+    }
+    /* 块级公式：$$ 单独一行开 / 关，或者一行 $$...$$ */
+    if (mathBlock) {
+      if (tline === "$$") {
+        out.push(<p key={key++} className="skc-tex-p">{tex(mathBlock.join("\n"), true)}</p>);
+        mathBlock = null;
+      } else mathBlock.push(raw);
+      continue;
+    }
+    if (tline === "$$") {
+      flush();
+      mathBlock = [];
+      continue;
+    }
+    if (tline.startsWith("$$") && tline.endsWith("$$") && tline.length > 4) {
+      flush();
+      out.push(<p key={key++} className="skc-tex-p">{tex(tline.slice(2, -2), true)}</p>);
+      continue;
+    }
+    if (!tline) {
       flush();
       continue;
     }
@@ -252,7 +403,7 @@ function Md({ text }: { text: string }) {
       out.push(<blockquote key={key++}>{mdInline(line.replace(/^>\s?/, ""))}</blockquote>);
       continue;
     }
-    if (/^(-{3,}|\*{3,})$/.test(line.trim())) {
+    if (/^(-{3,}|\*{3,})$/.test(tline)) {
       flush();
       out.push(<hr key={key++} />);
       continue;
@@ -275,7 +426,8 @@ function Md({ text }: { text: string }) {
     out.push(<p key={key++}>{mdInline(line)}</p>);
   }
   flush();
-  if (code) out.push(<pre key={key++}><code>{code.join("\n")}</code></pre>);
+  if (code) flushCode();
+  if (mathBlock) out.push(<p key={key++} className="skc-tex-p">{tex(mathBlock.join("\n"), true)}</p>);
   return <span className="skc-md">{out}</span>;
 }
 /** 虚拟声卡（VB-Audio CABLE Output / Voicemeeter / 声音映射器 / 立体声混音）—— 选它当麦就是全 0。 */
@@ -421,6 +573,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [stgOn, setStgOn] = useState(true);
   const [stgTop, setStgTop] = useState(true);
   const [stgSize, setStgSize] = useState("760");
+  const [hotOn, setHotOn] = useState(true);
   const [cfgMsg, setCfgMsg] = useState("");
   const [cfgSaving, setCfgSaving] = useState(false);
   // 透明窗口（pywebview 悬浮球）里 backdrop-filter 会把背后没内容的地方渲成一块白（WebView2 的透明背景
@@ -1137,6 +1290,28 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     [controlUrl],
   );
 
+  /* ───── 公式/图「上屏」：SVG → PNG → 上传 → 无边框舞台 ───── */
+  useEffect(() => {
+    const onSvg = async (ev: Event) => {
+      const svg = (ev as CustomEvent<{ svg?: string }>).detail?.svg || "";
+      if (!svg) return;
+      try {
+        const dataUrl = await svgToPng(svg);
+        const r = await fetch(controlUrl + "/media/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ b64: dataUrl, name: "diagram.png" }),
+        });
+        const d = (await r.json()) as { ok?: boolean; path?: string };
+        if (d?.ok && d.path) await stagePath(d.path, "image");
+      } catch {
+        /* 上屏失败不影响正文 */
+      }
+    };
+    window.addEventListener("skc-stage-svg", onSvg);
+    return () => window.removeEventListener("skc-stage-svg", onSvg);
+  }, [controlUrl, stagePath]);
+
   /* ───────────────── 发送（打字） ───────────────── */
   type SayResult = { reply: string; media?: Array<{ kind: string; path: string }> };
   const defaultReply = async (text: string): Promise<SayResult> => {
@@ -1417,12 +1592,14 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         code?: { enabled?: boolean; provider?: string; model?: string; has_key?: boolean; alive?: boolean; busy?: boolean };
         research?: { depth?: string; model?: string; voice_clip?: boolean };
         stage?: { enabled?: boolean; topmost?: boolean; size?: number; radius?: number };
+        hot?: { enabled?: boolean };
       };
       setRDepth(String(d.research?.depth || "standard"));
       setRModel(String(d.research?.model || ""));
       setStgOn(d.stage?.enabled !== false);
       setStgTop(d.stage?.topmost !== false);
       setStgSize(String(d.stage?.size ?? 760));
+      setHotOn(d.hot?.enabled !== false);
       setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive, models: d.models });
       setCodeOn(d.code?.enabled !== false);
       setCodeProv(String(d.code?.provider || "deepseek"));
@@ -1491,6 +1668,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       code: { enabled: codeOn, provider: codeProv.trim() || "deepseek", model: codeModel.trim() || "deepseek-flash" },
       research: { depth: rDepth, model: rModel.trim(), voice_clip: clipOn },
       stage: { enabled: stgOn, topmost: stgTop, size: Math.max(240, Math.min(1600, Number(stgSize) || 760)) },
+      hot: { enabled: hotOn },
     };
     if (codeKey.trim()) (patch.code as Record<string, unknown>).api_key = codeKey.trim();
     if (brainKey.trim()) (patch.models as Record<string, Record<string, string>>).brain.api_key = brainKey.trim();
@@ -1526,7 +1704,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     } finally {
       setCfgSaving(false);
     }
-  }, [asrEngine, brainBase, brainKey, brainModel, calmMs, capDraft, clipOn, codeKey, codeModel, codeOn, codeProv, controlUrl, diveUrl, guardMode, laapDraft, localBargeIn, proDraft, rDepth, rModel, rtFps, rtQuality, rtVideo, rtWidth, specOn, stgOn, stgSize, stgTop, visionBase, visionKey, visionModel, voiceEngine, voiceKey, voiceId, voiceLoud, voiceSpeed, voiceStyle, wsUrl]);
+  }, [asrEngine, brainBase, brainKey, brainModel, calmMs, capDraft, clipOn, codeKey, codeModel, codeOn, codeProv, controlUrl, diveUrl, guardMode, hotOn, laapDraft, localBargeIn, proDraft, rDepth, rModel, rtFps, rtQuality, rtVideo, rtWidth, specOn, stgOn, stgSize, stgTop, visionBase, visionKey, visionModel, voiceEngine, voiceKey, voiceId, voiceLoud, voiceSpeed, voiceStyle, wsUrl]);
 
   /* ───────────────── 渲染 ───────────────── */
   const theme = SKYDIVE_CHAT_THEME[state];
@@ -2391,6 +2569,26 @@ export default function SkydiveChat(props: SkydiveChatProps) {
                 spellCheck={false}
               />
             </label>
+            <div className="skc-set-sub">热加载（改代码 / 前端资源后自动生效，不用手动重启）</div>
+            <div className="skc-seg" role="radiogroup" aria-label="热加载开关" data-seg="hot-on">
+              {[
+                { k: true, label: "开" },
+                { k: false, label: "关" },
+              ].map((o) => (
+                <button
+                  key={String(o.k)}
+                  type="button"
+                  role="radio"
+                  aria-checked={hotOn === o.k}
+                  className="skc-segbtn"
+                  data-hot-on={o.k ? "1" : "0"}
+                  data-on={hotOn === o.k ? "" : undefined}
+                  onClick={() => setHotOn(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
           </div>
           <footer className="skc-set-foot">
             <button type="button" className="skc-set-save" onClick={() => void saveSettings()} disabled={cfgSaving}>

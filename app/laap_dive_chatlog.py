@@ -27,10 +27,117 @@ from typing import Any, Dict, Iterable, List, Optional
 HERE = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("LAAP_DIVE_STATE_DIR") or (HERE / "_state"))
 LOG_FILE = Path(os.environ.get("LAAP_DIVE_CHATLOG") or (STATE / "chat-log.jsonl"))
+# 同源 sqlite：对话账本的主存放在这儿（网关 / 控制口 / 内嵌在客户端的 dive / 研究模块 都读写同一个库）
+# chat-log.jsonl 保留为“流水兵账”（append-only 备份，兼容旧读法）
+DB_FILE = Path(os.environ.get("LAAP_DIVE_DB") or (STATE / "dive.sqlite3"))
 
 _LOCK = threading.Lock()
-VALID_SOURCES = ("voice", "typed", "proactive", "device", "screen", "system", "task", "lumen")
+VALID_SOURCES = ("voice", "typed", "proactive", "device", "screen", "system", "task", "lumen", "research")
 MAX_TEXT = 4000  # 单条上限；太长的正文截断后保留头尾（日历只做预览，全文在记忆库里）
+
+# ────────── sqlite（同源库）──────────
+_DB_READY = False
+
+
+def _conn():
+    import sqlite3  # noqa: PLC0415
+    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(DB_FILE), timeout=8)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+
+def ensure_db() -> bool:
+    """建表 + 一次性把旧 chat-log.jsonl 搬进 sqlite（按 id 去重，幂等）。"""
+    global _DB_READY
+    if _DB_READY:
+        return True
+    try:
+        with _LOCK:
+            con = _conn()
+            con.execute("""CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY, ts REAL, date TEXT, time TEXT, role TEXT,
+                text TEXT, source TEXT, session TEXT)""")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_msg_ts ON messages(ts)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_msg_date ON messages(date)")
+            con.execute("""CREATE TABLE IF NOT EXISTS research (
+                id TEXT PRIMARY KEY, ts REAL, q TEXT, title TEXT, depth TEXT,
+                words INTEGER, score REAL, path TEXT)""")
+            con.commit()
+            n = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            if n == 0 and LOG_FILE.exists():
+                rows = []
+                for line in LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if isinstance(r, dict) and r.get("text") and r.get("id"):
+                        rows.append((str(r["id"]), float(r.get("ts") or 0), str(r.get("date") or ""),
+                                     str(r.get("time") or ""), str(r.get("role") or ""),
+                                     str(r.get("text") or ""), str(r.get("source") or "system"),
+                                     str(r.get("session") or "")))
+                if rows:
+                    con.executemany(
+                        "INSERT OR IGNORE INTO messages(id,ts,date,time,role,text,source,session) VALUES (?,?,?,?,?,?,?,?)",
+                        rows)
+                    con.commit()
+            con.close()
+        _DB_READY = True
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _db_insert(rec: Dict[str, Any]) -> None:
+    if not ensure_db():
+        return
+    try:
+        with _LOCK:
+            con = _conn()
+            con.execute(
+                "INSERT OR IGNORE INTO messages(id,ts,date,time,role,text,source,session) VALUES (?,?,?,?,?,?,?,?)",
+                (str(rec.get("id")), float(rec.get("ts") or 0), str(rec.get("date") or ""),
+                 str(rec.get("time") or ""), str(rec.get("role") or ""), str(rec.get("text") or ""),
+                 str(rec.get("source") or "system"), str(rec.get("session") or "")))
+            con.commit()
+            con.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _db_rows(sql: str, args: tuple = ()) -> List[Dict[str, Any]]:
+    if not ensure_db():
+        return []
+    try:
+        con = _conn()
+        rows = [dict(r) for r in con.execute(sql, args).fetchall()]
+        con.close()
+        return rows
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def research_record(rid: str, q: str, title: str, depth: str = "", words: int = 0,
+                    score: Optional[float] = None, path: str = "") -> None:
+    """研究稿入库（同源 sqlite 的 research 表）。"""
+    if not ensure_db():
+        return
+    try:
+        with _LOCK:
+            con = _conn()
+            con.execute(
+                "INSERT OR REPLACE INTO research(id,ts,q,title,depth,words,score,path) VALUES (?,?,?,?,?,?,?,?)",
+                (str(rid), time.time(), str(q)[:2000], str(title)[:200], str(depth),
+                 int(words or 0), float(score) if isinstance(score, (int, float)) else None, str(path)))
+            con.commit()
+            con.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _clip(text: str) -> str:
@@ -65,13 +172,14 @@ def record(role: str, text: str, source: str = "voice", session: str = "", ts: O
     }
     if not rec["text"]:
         return {}
+    _db_insert(rec)          # ① 同源 sqlite（主存）
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _LOCK:
             with open(LOG_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:  # noqa: BLE001
-        return {}
+        pass
     return rec
 
 
@@ -92,7 +200,10 @@ def record_turn(user: str, reply: str, source: str = "voice", session: str = "",
 
 
 def load_all() -> List[Dict[str, Any]]:
-    """全量读（坏行跳过，不因一行坏拦住整本账）。"""
+    """全量读：优先同源 sqlite；库不在/读不到 → 回 jsonl 旧路。"""
+    rows = _db_rows("SELECT id,ts,date,time,role,text,source,session FROM messages ORDER BY ts ASC")
+    if rows:
+        return rows
     out: List[Dict[str, Any]] = []
     try:
         with _LOCK:
@@ -139,5 +250,6 @@ def stats() -> Dict[str, Any]:
         s = str(r.get("source") or "?")
         by_source[s] = by_source.get(s, 0) + 1
     days = sorted({r.get("date") for r in rows if r.get("date")})
-    return {"file": str(LOG_FILE), "count": len(rows), "days": len(days),
-            "first": days[0] if days else None, "last": days[-1] if days else None, "by_source": by_source}
+    return {"file": str(DB_FILE), "jsonl": str(LOG_FILE), "count": len(rows), "days": len(days),
+            "first": days[0] if days else None, "last": days[-1] if days else None, "by_source": by_source,
+            "research": len(_db_rows("SELECT id FROM research"))}

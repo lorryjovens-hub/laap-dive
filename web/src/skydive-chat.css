@@ -1543,3 +1543,55 @@ button.skc-cal-cell:hover {
   text-underline-offset: 2px;
   word-break: break-all;
 }
+
+/* 公式（KaTeX）与 Mermaid 图（研究成稿 / 长回答） */
+.skc-tex {
+  display: inline-block;
+  vertical-align: middle;
+  max-width: 100%;
+}
+.skc-tex-d {
+  display: block;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0 4px;
+}
+.skc-tex .katex {
+  font-size: 1.03em;
+  color: var(--skc-ink);
+}
+.skc-tex-d .katex {
+  font-size: 1.08em;
+}
+.skc-tex-p {
+  margin: 2px 0 8px;
+  overflow-x: auto;
+}
+.skc-mmd {
+  display: block;
+  position: relative;
+  margin: 4px 0 8px;
+  padding: 22px 8px 8px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--skc-line);
+  overflow-x: auto;
+}
+.skc-mmd-svg {
+  display: block;
+}
+.skc-mmd-svg svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+}
+.skc-mmd > .skc-media-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  opacity: 0.62;
+}
+.skc-mmd:hover > .skc-media-btn {
+  opacity: 1;
+}

@@ -11,6 +11,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "katex": "^0.16.11",
+    "mermaid": "^11.17.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

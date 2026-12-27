@@ -158,6 +158,18 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, STG.status())
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/hot", "/api/hot"):
+            try:
+                import laap_dive_hot as HOT  # noqa: PLC0415
+                return self._send(200, {"ok": True, **HOT.status()})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/db", "/api/db"):
+            try:
+                import laap_dive_chatlog as CL  # noqa: PLC0415
+                return self._send(200, {"ok": True, **CL.stats()})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         if u.path in ("/proactive", "/api/proactive"):
             try:
                 import laap_dive_proactive as P  # noqa: PLC0415
@@ -281,6 +293,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, STG.hide())
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/reload", "/api/reload"):
+            # 手动热重载：重载可热加载模块 + 推 reload 让页面刷新（改主文件时网关自己会退出重启）
+            try:
+                import laap_dive_hot as HOT  # noqa: PLC0415
+                return self._send(200, HOT.reload_now())
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         if u.path in ("/media/upload", "/api/media/upload"):
             # 用户往对话框里丢的文件（图/录音/视频）：base64 → 存到 GEN_DIR/uploads/，回路径给前端显示
             try:
@@ -300,7 +319,74 @@ class _Handler(BaseHTTPRequestHandler):
                 p.write_bytes(data)
                 kind = ("image" if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif")
                         else ("video" if ext in (".mp4", ".webm") else "audio"))
-                return self._send(200, {"ok": True, "path": str(p), "kind": kind})
+                out = {"ok": True, "path": str(p), "kind": kind, "name": name}
+                if kind == "audio":
+                    # 录音 → 转写（本地 SenseVoice 先试；不行再 DeepSeek ASR；都不行就把原文留着）
+                    txt = ""
+                    try:
+                        import laap_dive_localvoice as LV  # noqa: PLC0415
+                        if ext == ".wav":
+                            txt = LV.asr_wav(data, "zh") or ""
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not txt:
+                        try:
+                            import laap_dive_ds as _DS  # noqa: PLC0415
+                            txt = _DS.asr(str(p)) or ""
+                        except Exception:  # noqa: BLE001
+                            pass
+                    out["text"] = txt[:4000]
+                elif kind == "video":
+                    # 视频 → 抽 3 帧拼成一张预览图（给 see_image 看）+ 时长
+                    try:
+                        import cv2  # noqa: PLC0415
+                        cap = cv2.VideoCapture(str(p))
+                        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+                        n = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                        dur = (n / fps) if fps else 0.0
+                        frames = []
+                        for frac in (0.08, 0.5, 0.85):
+                            if n <= 0:
+                                break
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * frac))
+                            ok, fr = cap.read()
+                            if not ok:
+                                continue
+                            h, w = fr.shape[:2]
+                            sc = 520.0 / max(w, h)
+                            fr = cv2.resize(fr, (int(w * sc), int(h * sc)))
+                            fp = updir / (p.stem + f"-f{len(frames) + 1}.jpg")
+                            cv2.imwrite(str(fp), fr, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                            frames.append(str(fp))
+                        cap.release()
+                        sheet = ""
+                        if frames:
+                            from PIL import Image  # noqa: PLC0415
+                            ims = [Image.open(f) for f in frames]
+                            W = sum(i.width for i in ims)
+                            H = max(i.height for i in ims)
+                            sh = Image.new("RGB", (W, H), (10, 12, 18))
+                            x = 0
+                            for im in ims:
+                                sh.paste(im, (x, 0))
+                                x += im.width
+                            sp = updir / (p.stem + "-sheet.jpg")
+                            sh.save(str(sp), quality=85)
+                            sheet = str(sp)
+                        out["frames"] = frames
+                        out["preview"] = sheet
+                        out["duration_s"] = round(dur, 1)
+                    except Exception as exc:  # noqa: BLE001
+                        out["video_error"] = f"{type(exc).__name__}: {exc}"[:160]
+                elif kind == "image":
+                    # 图太小时也给个尺寸信息，方便模型知道分辨率
+                    try:
+                        from PIL import Image as _Im  # noqa: PLC0415
+                        with _Im.open(str(p)) as im:
+                            out["size"] = [im.width, im.height]
+                    except Exception:  # noqa: BLE001
+                        pass
+                return self._send(200, out)
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         self._send(404, {"ok": False, "error": "not found"})

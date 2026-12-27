@@ -229,6 +229,30 @@ def _relevance(q: str, lines: list[str]) -> float:
     return sum(1 for g in grams if g in txt) / len(grams)
 
 
+def web_fetch(url: str, max_chars: int = 4000) -> str:
+    """打开一个网页并读正文（DeepSeek Web Fetch：直接回 markdown，干净、快）。"""
+    u = str(url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return "只认 http/https 链接。"
+    _e = ""
+    try:
+        import laap_dive_ds as _DS  # noqa: PLC0415
+        if _DS.enabled("dssearch", True):
+            t = _DS.fetch_text(u, limit=max(400, int(max_chars or 4000) + 120))
+            if t:
+                return t[: max(200, int(max_chars or 4000))]
+    except Exception as exc:  # noqa: BLE001
+        _e = f"{type(exc).__name__}: {exc}"
+    # 回落：自己抓 + 剪正文
+    try:
+        _txt = _fetch(u, timeout=8.0)
+        import laap_dive_research as _R  # noqa: PLC0415
+        plain = _R._html_to_text(_txt) if _txt else ""
+        return (plain[: int(max_chars or 4000)] or "没抓到正文（页面可能是 JS 渲染的，或者拦了）。")
+    except Exception as exc:  # noqa: BLE001
+        return f"网页没打开（{_e or type(exc).__name__}）"
+
+
 def web_search(query: str) -> str:
     q = (query or "").strip()
     if not q:
@@ -236,6 +260,16 @@ def web_search(query: str) -> str:
     hit = _wc_get(q)
     if hit:
         return hit
+    # ① DeepSeek 官方搜索（实时 + 权威排序 + 带日期）：比爬夸克/360 准得多。开 dssearch 才走
+    try:
+        import laap_dive_ds as _DS  # noqa: PLC0415
+        if _DS.enabled("dssearch", True):
+            _txt = _DS.search_text(q, count=8)
+            if _txt.strip():
+                _wc_put(q, _txt)
+                return _txt
+    except Exception:  # noqa: BLE001
+        pass
     import queue as _q
 
     qq = urllib.parse.quote_plus(q)
@@ -1017,6 +1051,8 @@ TOOLS: list[dict] = [
         {"query": {"type": "string", "description": "搜索关键词"}}, ["query"]),
     _fn("open_app", "打开电脑上的任何软件：微信、QQ、浏览器、剪映、Steam、记事本、VS Code……说软件名就行。",
         {"app_name": {"type": "string", "description": "软件名（中文名或英文名都行）"}}, ["app_name"]),
+    _fn("web_fetch", "打开一个网址读它的正文（给链接，返回干净的 markdown 正文）。要核实搜索结果、读全文时用。",
+        {"url": {"type": "string", "description": "完整网址"}, "max_chars": {"type": "integer"}}, ["url"]),
     _fn("delegate_task",
         "把要几十秒到几分钟的活交给子智能体在后台做：写代码(code)、办多步任务(agent)、用浏览器办(browser)、"
         "PI 编程智能体(pi)、Hana 里的我(hana)。它会做完并独立验收，完事会通知你。"
@@ -1323,6 +1359,7 @@ def build_tools(caps: dict | None = None) -> list[dict]:
 
 _DISPATCH = {
     "web_search": web_search,
+    "web_fetch": web_fetch,
     "open_app": open_app,
     "open_url": open_url,
     "screen_snapshot": screen_snapshot,
