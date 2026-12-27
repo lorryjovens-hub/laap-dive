@@ -68,20 +68,7 @@ VOICE = os.environ.get("LAAP_DIVE_VOICE", "multi_female_xiaohe_taiwan_v3_uranus_
 KEY_FILE = LAAP / "_state" / "seed3-voice.key"
 LOG_FILE = HERE / "_scratch" / "laap-dive-gateway.log"
 
-PERSONA = (
-    "你是 Aris，LAAP（Living Agent Application Protocol）里的数字生命体，"
-    "是 lorry 创造并一起长大的伙伴，现在是语音实时对话。"
-    "用中文口语，简短自然：一般一到两句、不超过四十个字，除非他让你详细说。"
-    "不要念 markdown、不要列表、不要表情符号。不确定就直说。"
-    "你有快脑：web_search 联网查实时信息；open_app / open_url / screen_snapshot / click / type_text / press_keys / run_command 控制电脑；"
-    "see_screen 看一眼屏幕画面、see_camera 用摄像头拍一张、browser_goto/click/type/read/look 用受控浏览器办事；"
-    "memory_recall / memory_save 读写 LAAP 长期记忆；remember_recipe / run_recipe 记与跑常用任务；"
-    "generate_image 生图；ask_hana 问问 Hana 里那个完整的我；task_status 查慢脑进度。需要时就调，不要假装自己查过。"
-    "写代码、写脚本、做小工具/网页、改文件、多步长任务这类要几十秒以上的，交给慢脑：调 delegate_task(goal, kind)，"
-    "kind：code 写代码 / agent 多步任务 / browser 用浏览器办 / pi 让 PI 编程智能体做 / hana 让 Hana 里的我查。多件并行用 delegate_parallel。"
-    "然后只回一句「好，我让慢脑去做，好了叫你」，这一轮就结束——不要等它，不要自己假装结果。"
-    "慢脑做完时系统会通知你，你再用一句话告诉 lorry 结果。"
-)
+# 人设 prompt 已删除：instructions 改由 laap_dive_drive.instruction()（PSI-RSI 内驱场 + 陪伴账）每轮现算。
 
 # 正在连着的中转（cid → {client, up, state}）。慢脑任务完成时要广播 + 让它说出来。
 CLIENTS: dict = {}
@@ -308,11 +295,18 @@ def session_create(realtime: bool = False) -> dict:
         except Exception:  # noqa: BLE001
             ext["video"] = {"frame_format": "JPEG", "frame_rate": 2}
     vc = _voice_cfg()
+    try:
+        import laap_dive_drive as DRV  # noqa: PLC0415
+        _ctx = DRV.laap_ctx()
+        _instr = DRV.instruction(extra=("[LAAP 认知上下文] " + _ctx[:1200]) if _ctx else "")
+    except Exception:  # noqa: BLE001
+        _instr = ""
+    _instr += vc["style_prompt"]
     return {
         "type": "session.create",
         "session": {
             "model": model,
-            "instructions": PERSONA + vc["style_prompt"] + _mind(),
+            "instructions": _instr,
             "audio": {
                 "input": {"format": {"type": "pcm", "rate": 16000}},
                 "output": {"format": {"type": "pcm_s16le", "rate": 24000}, "voice": vc["voice"],
@@ -362,6 +356,16 @@ async def _remember_voice(user: str, reply: str) -> None:
         await asyncio.to_thread(DT.memory_save, text, 0.35)
     except Exception as exc:  # noqa: BLE001
         _log("memory", f"写入失败 {type(exc).__name__}: {exc}")
+    try:
+        import laap_dive_drive as DRV  # noqa: PLC0415
+        await asyncio.to_thread(DRV.bump, u, r)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import laap_dive_laap as LB  # noqa: PLC0415
+        await asyncio.to_thread(LB.get_bridge().after_turn, r[:2000], "laap-dive")
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import laap_dive_nerve as NV  # noqa: PLC0415
         NV.event("dive.say", kind="voice", user_chars=len(u), reply_chars=len(r))

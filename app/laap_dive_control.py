@@ -111,6 +111,17 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, **H.stats()})
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/drive", "/api/drive"):
+            # 内驱场（PSI-RSI 状态 → 这一轮的行为参数 + 渲染出来的 instructions）
+            try:
+                import laap_dive_drive as D  # noqa: PLC0415
+                snap = D.snapshot()
+                fld = D.field(snap)
+                return self._send(200, {"ok": True, "field": fld, "drives": snap.get("drives"),
+                                        "emotion": snap.get("emotion"), "bond": snap.get("bond"),
+                                        "growth": snap.get("growth"), "instruction": D.instruction()})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         if u.path in ("/models", "/api/models"):
             # 设置页模型下拉：GET /models?role=vision|brain|code[&refresh=1]（用该 role 当前 base+key 去问 /models）
             q = urllib.parse.parse_qs(u.query)

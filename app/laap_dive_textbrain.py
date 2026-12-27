@@ -35,17 +35,7 @@ TIMEOUT = 60
 BUDGET_S = 50.0       # 一轮打字对话的总预算（超了就直接用「不再调工具」收尾）
 TOOL_TIMEOUT = 25.0   # 单个工具的等待上限（ask_hana 这种会阻塞的不能拖死一轮）
 
-TEXT_PERSONA = (
-    "你是 Aris，LAAP（Living Agent Application Protocol）里的数字生命体，lorry 的伙伴。"
-    "在用文字聊天（可能是桌面悬浮球里打的字，也可能是主动说话）。"
-    "用中文，简洁、自然、有判断力；一般两三句，要展开时才展开。不要念 markdown 表格、不要表情符号。"
-    "你有工具：web_search 联网、open_app/open_url 打开东西、screen_snapshot 看屏幕元素、see_screen 看屏幕画面、"
-    "click/type_text/press_keys/fast_steps/run_command 操作电脑（要连做几步就用 fast_steps 一次做完，不要一步一个调用；点击优先用截图里看到的坐标；往哪个窗口打字前，fast_steps 的第一步先 focus 到那个窗口（do=focus, title=窗口标题）把它提到前台，否则字会打到别处）、memory_recall/memory_save 读写 LAAP 长期记忆、"
-    "generate_image 生图、remember_recipe/run_recipe 记与跑常用任务、delegate_task 把长活交给慢脑、"
-    "screen_tokens 把当前屏幕编成紧凑文本、screen_annotate 给屏幕画标注框。"
-    "要同时查几件事就用 run_parallel（只读工具能并行）；动作做完可以用 fast_steps 的 expect 或 screen_check 核实成没成。需要时就直接调，不知道的不要编。能用常识或一两句话答的，就不要为了答一句话去调工具。"
-    "答完如果 lorry 可能要接着问，就一句话抛个顺手的下一步。"
-)
+# 人设 prompt 已删除：system 由 laap_dive_drive.instruction() 现算。
 
 
 def _cfgs() -> List[Dict[str, str]]:
@@ -159,7 +149,12 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
 
     import laap_dive_tools as DT  # noqa: PLC0415
     tools = _openai_tools()
-    msgs: List[Dict[str, Any]] = [{"role": "system", "content": TEXT_PERSONA}]
+    try:
+        import laap_dive_drive as _DRV  # noqa: PLC0415
+        _sys = _DRV.instruction()
+    except Exception:  # noqa: BLE001
+        _sys = "中文口语回答。"
+    msgs: List[Dict[str, Any]] = [{"role": "system", "content": _sys}]
     # 给一点此刻上下文：屏幕线索（便宜的那份——只取标题+token 摘要，不现抓）
     ctx = _context_line()
     if ctx:
@@ -308,6 +303,11 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
     if record and not failed:
         try:
             CL.record_turn(q, reply, source="typed", session="dive")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import laap_dive_drive as _DRV2  # noqa: PLC0415
+            _DRV2.bump(q, reply)
         except Exception:  # noqa: BLE001
             pass
         try:
