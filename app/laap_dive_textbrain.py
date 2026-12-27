@@ -78,7 +78,8 @@ def _openai_tools() -> List[Dict[str, Any]]:
     return out
 
 
-def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool = True) -> Dict[str, Any]:
+def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool = True,
+        clip: bool = False) -> Dict[str, Any]:
     t0 = time.time()
     deadline = t0 + BUDGET_S
     q = (text or "").strip()
@@ -300,6 +301,29 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
     failed = not reply
     if failed:
         reply = "我这会儿没接上（" + (err or "模型没回话") + "）。再说一次试试？"
+    # 多模态：工具里带着的 [[img:路径]] / [[video:路径]] 扒出来 → 结果里给 media 列表（对话框直接渲染），正文里抹掉标记
+    media: List[Dict[str, str]] = []
+    if not failed:
+        import re as _re  # noqa: PLC0415
+        for m in _re.finditer(r"\[\[(img|video):([^\]]+)\]\]", reply):
+            kind = "image" if m.group(1) == "img" else "video"
+            media.append({"kind": kind, "path": m.group(2).strip()})
+        if media:
+            reply = _re.sub(r"\s*\[\[(?:img|video):[^\]]+\]\]", "", reply).strip()
+        # 「回复附录音」：把这句话合成一段 wav 当媒体返回（设置里默认关，单次可用 clip=True）
+        if clip:
+            try:
+                import laap_dive_localvoice as LV  # noqa: PLC0415
+                pcm, _meta = LV.tts_pcm(reply[:400])
+                if pcm:
+                    wav = LV.pcm16_to_wav(pcm, 24000)
+                    import laap_dive_gen as _GEN  # noqa: PLC0415
+                    _GEN.GEN_DIR.mkdir(parents=True, exist_ok=True)
+                    p = _GEN.GEN_DIR / ("clip-" + time.strftime("%m%d-%H%M%S") + ".wav")
+                    p.write_bytes(wav)
+                    media.append({"kind": "audio", "path": str(p)})
+            except Exception as exc:  # noqa: BLE001
+                err = err or f"clip: {type(exc).__name__}"
     ms = int((time.time() - t0) * 1000)
     if (not failed) and traj:
         # 技能自增长：把这条成功轨迹（≥2 步）归纳成带槽位的配方
@@ -325,7 +349,7 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
             pass
         _post_turn_async(q, reply)
     return {"ok": (not failed), "reply": reply, "tools": used, "ms": ms,
-            "model": model, "error": err}
+            "model": model, "error": err, "media": media}
 
 
 def _recent_block(n: int = 12) -> str:

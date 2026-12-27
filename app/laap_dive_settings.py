@@ -59,6 +59,10 @@ DEFAULTS: Dict[str, Any] = {
     # 代码引擎（laap_dive_code）：常驻 PI RPC 会话——说话就开写，流式、可改口、可停
     "code": {"enabled": True, "provider": "deepseek", "model": "deepseek-flash",
              "api_key": "", "thinking": "low", "work_dir": "", "context_files": False},
+    # 探索研究模式（laap_dive_research）：depth=quick/standard/deep；model 留空用 brain 链
+    "research": {"depth": "standard", "model": "deepseek-v4-pro", "voice_clip": False},
+    # 无边框舞台（skydive_stage）：在屏幕上直接放图/视频/录音（无标题栏、无边框、圆角带柔影）
+    "stage": {"enabled": True, "topmost": True, "size": 760, "radius": 18},
 }
 
 _LOCK = threading.Lock()
@@ -215,6 +219,8 @@ def public_view() -> Dict[str, Any]:
         "models": _models_public(d),
         "guard": dict(d.get("guard") or {}),
         "code": _code_public(d),
+        "research": dict(d.get("research") or {}),
+        "stage": dict(d.get("stage") or {}),
     }
 
 

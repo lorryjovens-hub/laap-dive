@@ -1325,3 +1325,221 @@ button.skc-cal-cell:hover {
   background: #12141f;
   color: #e9e5f6;
 }
+
+/* ── 多模态 & 研究模式（2026-12-27）────────────────────────────── */
+
+/* 输入框上方的一排工具胶囊：深研 / 录音 / 发文件 */
+.skc-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px 0;
+}
+.skc-chipbtn {
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--skc-line);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--skc-dim);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+.skc-chipbtn:hover {
+  color: var(--skc-ink);
+  background: rgba(255, 255, 255, 0.08);
+}
+.skc-chipbtn[data-on] {
+  color: #0e1017;
+  background: var(--skc-accent, #a8e3df);
+  border-color: transparent;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--skc-accent, #a8e3df) 32%, transparent);
+}
+.skc-chipbtn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.skc-chipbtn:focus-visible {
+  outline: 2px solid var(--skc-accent, #a8e3df);
+  outline-offset: 2px;
+}
+.skc-file {
+  display: none;
+}
+.skc-tools-hint {
+  min-width: 0;
+  font-size: 11px;
+  color: var(--skc-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 录音气泡：Audio 控件铺满气泡宽 */
+.skc-media audio {
+  width: 100%;
+  height: 34px;
+  display: block;
+  border-radius: 10px;
+}
+.skc-media img[role="button"] {
+  cursor: zoom-in;
+}
+.skc-media-btn {
+  margin-top: 4px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--skc-line);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--skc-dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.skc-media-btn:hover {
+  color: var(--skc-ink);
+  background: rgba(255, 255, 255, 0.09);
+}
+.skc-media-btn:focus-visible {
+  outline: 2px solid var(--skc-accent, #a8e3df);
+  outline-offset: 2px;
+}
+
+/* 研究成稿卡片：在气泡里渲染 markdown，默认只露标题 + 摘要几行，点「展开全文」读整篇 */
+.skc-doc {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+  text-align: left;
+}
+.skc-doc-title {
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--skc-ink);
+}
+.skc-doc-meta {
+  font-size: 11px;
+  color: var(--skc-faint);
+}
+.skc-doc-verdict {
+  font-size: 12px;
+  color: var(--skc-dim);
+  line-height: 1.5;
+}
+.skc-doc-body {
+  display: block;
+  max-height: 180px;
+  overflow: hidden;
+  position: relative;
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--skc-ink);
+}
+.skc-doc-body[data-open] {
+  max-height: 46vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.skc-doc-body:not([data-open])::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 44px;
+  background: linear-gradient(to bottom, transparent, rgba(14, 16, 29, 0.96));
+  pointer-events: none;
+}
+.skc-doc-body::-webkit-scrollbar {
+  width: 6px;
+}
+.skc-doc-body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+}
+.skc-doc-btn {
+  align-self: flex-start;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--skc-line);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--skc-ink);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.skc-doc-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+.skc-doc-btn:focus-visible {
+  outline: 2px solid var(--skc-accent, #a8e3df);
+  outline-offset: 2px;
+}
+
+/* Markdown 排版（Md 组件） */
+.skc-md {
+  display: block;
+}
+.skc-md h3 {
+  margin: 10px 0 4px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--skc-ink);
+}
+.skc-md h4 {
+  margin: 8px 0 3px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--skc-ink);
+}
+.skc-md p {
+  margin: 0 0 6px;
+}
+.skc-md ul,
+.skc-md ol {
+  margin: 0 0 6px;
+  padding-left: 18px;
+}
+.skc-md li {
+  margin: 0 0 3px;
+}
+.skc-md blockquote {
+  margin: 0 0 6px;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--skc-accent, #a8e3df) 55%, transparent);
+  color: var(--skc-dim);
+}
+.skc-md code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  font-family: ui-monospace, MENLO, Consolas, monospace;
+  font-size: 11.5px;
+}
+.skc-md pre {
+  margin: 0 0 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.35);
+  overflow-x: auto;
+}
+.skc-md pre code {
+  background: transparent;
+  padding: 0;
+}
+.skc-md hr {
+  border: 0;
+  border-top: 1px solid var(--skc-line);
+  margin: 8px 0;
+}
+.skc-md a {
+  color: var(--skc-accent, #a8e3df);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+}

@@ -22,6 +22,7 @@ import {
   useState,
   type CSSProperties,
   type FormEvent,
+  type ReactNode,
 } from "react";
 import { createDottedOrb, type DottedOrb } from "./skydiveOrb";
 import { createDivePlayer, createDiveCapture } from "./diveAudio";
@@ -34,10 +35,12 @@ export interface ChatMessage {
   id: string;
   role: "you" | "aris";
   text: string;
-  /** 生图/生视频产出的媒体（由 dive 控制口的 /media 端供） */
-  media?: { kind: "image" | "video"; path: string };
-  /** 这条是怎么来的：主动观察说的、语音、打字。不填 = 普通对话。 */
-  tag?: "proactive" | "voice" | "typed" | string;
+  /** 生图/生视频/录音回复等媒体（由 dive 控制口的 /media 端供） */
+  media?: { kind: "image" | "video" | "audio"; path: string };
+  /** 研究成稿（探索研究模式）：标题 + 万字级 markdown 正文 */
+  doc?: { id: string; title: string; text: string; words?: number; score?: number | null; verdict?: string; path?: string };
+  /** 这条是怎么来的：主动观察说的、语音、打字、研究。不填 = 普通对话。 */
+  tag?: "proactive" | "voice" | "typed" | "research" | string;
 }
 
 /** 右键悬浮球弹的设置页：每个胶囊对应 laap_dive_settings 的 capabilities 一项。 */
@@ -152,6 +155,7 @@ const SOURCE_LABEL: Record<string, string> = {
   system: "系统",
   task: "任务",
   lumen: "客户端",
+  research: "研究",
 };
 type CalDayInfo = { count: number; preview?: string; sources?: Record<string, number> };
 type CalItem = { id: string; time?: string; role: string; text: string; source?: string };
@@ -181,6 +185,99 @@ export interface SkydiveChatProps {
 
 let msgSeq = 0;
 const nextId = (p: string) => `${p}-${Date.now()}-${msgSeq++}`;
+
+/* ── 轻量 Markdown 渲染（研究成稿用）：标题 / 列表 / 引用 / 粗体 / 行内码 / 围栏代码 / 链接 ── */
+function mdInline(s: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+  while ((m = re.exec(s))) {
+    if (m.index > last) out.push(s.slice(last, m.index));
+    const t = m[0];
+    if (t.startsWith("**")) out.push(<b key={k++}>{t.slice(2, -2)}</b>);
+    else if (t.startsWith("`")) out.push(<code key={k++}>{t.slice(1, -1)}</code>);
+    else {
+      const mm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(t);
+      out.push(<a key={k++} href={mm?.[2]} target="_blank" rel="noreferrer">{mm?.[1]}</a>);
+    }
+    last = m.index + t.length;
+  }
+  if (last < s.length) out.push(s.slice(last));
+  return out;
+}
+
+function Md({ text }: { text: string }) {
+  const lines = (text || "").split("\n");
+  const out: ReactNode[] = [];
+  let list: string[] = [];
+  let ordered = false;
+  let code: string[] | null = null;
+  let key = 0;
+  const flush = () => {
+    if (!list.length) return;
+    const items = list.map((li, i) => <li key={i}>{mdInline(li)}</li>);
+    out.push(ordered ? <ol key={key++}>{items}</ol> : <ul key={key++}>{items}</ul>);
+    list = [];
+  };
+  for (const raw of lines) {
+    const line = raw.replace(/\s+$/, "");
+    if (line.trim().startsWith("```")) {
+      if (code) {
+        out.push(<pre key={key++}><code>{code.join("\n")}</code></pre>);
+        code = null;
+      } else {
+        flush();
+        code = [];
+      }
+      continue;
+    }
+    if (code) {
+      code.push(raw);
+      continue;
+    }
+    if (!line.trim()) {
+      flush();
+      continue;
+    }
+    const h = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (h) {
+      flush();
+      out.push(h[1].length <= 2 ? <h3 key={key++}>{mdInline(h[2])}</h3> : <h4 key={key++}>{mdInline(h[2])}</h4>);
+      continue;
+    }
+    if (/^>\s?/.test(line)) {
+      flush();
+      out.push(<blockquote key={key++}>{mdInline(line.replace(/^>\s?/, ""))}</blockquote>);
+      continue;
+    }
+    if (/^(-{3,}|\*{3,})$/.test(line.trim())) {
+      flush();
+      out.push(<hr key={key++} />);
+      continue;
+    }
+    const ul = /^\s*[-*]\s+(.*)$/.exec(line);
+    const ol = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    if (ul) {
+      if (list.length && ordered) flush();
+      ordered = false;
+      list.push(ul[1]);
+      continue;
+    }
+    if (ol) {
+      if (list.length && !ordered) flush();
+      ordered = true;
+      list.push(ol[1]);
+      continue;
+    }
+    flush();
+    out.push(<p key={key++}>{mdInline(line)}</p>);
+  }
+  flush();
+  if (code) out.push(<pre key={key++}><code>{code.join("\n")}</code></pre>);
+  return <span className="skc-md">{out}</span>;
+}
 /** 虚拟声卡（VB-Audio CABLE Output / Voicemeeter / 声音映射器 / 立体声混音）—— 选它当麦就是全 0。 */
 const isVirtualMicLabel = (s: string) =>
   /(virtual|cable|voicemeeter|vb[-_ ]?audio|sound mapper|mapper|映射器|stereo mix|立体声混音)/i.test(s || "");
@@ -208,6 +305,25 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [micOn, setMicOn] = useState(false);
   const [thinkingWord, setThinkingWord] = useState(0);
   const [revealId, setRevealId] = useState<string | null>(null);
+  /** 探索研究模式：打开后发送 → 走 /research（万字级学者稿），不是一次问答 */
+  const [researchOn, setResearchOn] = useState(false);
+  /** 回复附录音：把文字脑的回答合成一段 wav 当媒体返回来 */
+  const [clipOn, setClipOn] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("skc_clip") === "1";
+    } catch {
+      return false;
+    }
+  });
+  /** 哪些成稿展开了全文 */
+  const [docOpen, setDocOpen] = useState<Record<string, boolean>>({});
+  /** 上传（图片/录音/视频丢进对话框）忙不忙 */
+  const [upBusy, setUpBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  /** 已经上屏过的研究编号（轮询 + WS 两条路去重） */
+  const docIdsRef = useRef<Set<string>>(new Set());
+  /** 正在轮询中的研究：rid → 占位消息 id（WS 推过来时别重复上屏） */
+  const researchWaitRef = useRef<Record<string, string>>({});
 
   // 右键设置页（key / URL / 能力胶囊）
   const [wsUrl, setWsUrl] = useState<string>(() => {
@@ -299,6 +415,12 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [codeModel, setCodeModel] = useState("deepseek-flash");
   const [codeKey, setCodeKey] = useState("");
   const [codeMeta, setCodeMeta] = useState<{ has_key?: boolean; alive?: boolean; busy?: boolean }>({});
+  // 探索研究模式（laap_dive_research）与无边框舞台（skydive_stage）
+  const [rDepth, setRDepth] = useState("standard");
+  const [rModel, setRModel] = useState("");
+  const [stgOn, setStgOn] = useState(true);
+  const [stgTop, setStgTop] = useState(true);
+  const [stgSize, setStgSize] = useState("760");
   const [cfgMsg, setCfgMsg] = useState("");
   const [cfgSaving, setCfgSaving] = useState(false);
   // 透明窗口（pywebview 悬浮球）里 backdrop-filter 会把背后没内容的地方渲成一块白（WebView2 的透明背景
@@ -670,6 +792,37 @@ export default function SkydiveChat(props: SkydiveChatProps) {
                 const back = window.setTimeout(() => setState(micOnRef.current ? "listening" : "idle"), Array.from(t).length * 18 + 900);
                 timers.current.push(back);
               }
+            } else if (m.type === "research_done" || m.type === "research_failed") {
+              // 研究成稿（可能是语音/工具 deep_research 开的那篇）：轮询已经展示过的就跳过
+              const rid = String(m.id || "");
+              if (!rid || docIdsRef.current.has(rid)) return;
+              if (researchWaitRef.current[rid]) return; // 轮询那条路在看着，别重复上屏
+              if (m.type === "research_failed") {
+                docIdsRef.current.add(rid);
+                setMessages((prev) => [...prev, { id: nextId("note"), role: "aris", text: "那篇研究没做成：" + String(m.error || "") }]);
+                return;
+              }
+              docIdsRef.current.add(rid);
+              void (async () => {
+                try {
+                  const r = await fetch(controlUrl + "/research?id=" + encodeURIComponent(rid));
+                  const d = (await r.json()) as { ok?: boolean; title?: string; text?: string; words?: number; score?: number | null; verdict?: string; path?: string };
+                  if (d && d.ok && d.text) {
+                    setMessages((prev) => [
+                      ...prev,
+                      {
+                        id: nextId("doc"),
+                        role: "aris",
+                        text: d.verdict || "稿子写完了。",
+                        tag: "research",
+                        doc: { id: rid, title: d.title || "研究稿", text: d.text, words: d.words, score: d.score ?? null, verdict: d.verdict, path: d.path },
+                      },
+                    ]);
+                  }
+                } catch {
+                  /* 下次轮询/刷新还能看 */
+                }
+              })();
             } else if (m.type === "image" || m.type === "video") {
               const path = String(m.path || "");
               if (path) {
@@ -966,22 +1119,165 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, state, revealId, live]);
 
+  /* ───────────────── 媒体跨端共用 ───────────────── */
+  const mediaUrl = useCallback((p: string) => `${controlUrl}/media?path=${encodeURIComponent(p)}`, [controlUrl]);
+  /** 把一段图/视频/录音放到屏幕上（无边框舞台） */
+  const stagePath = useCallback(
+    async (path: string, kind?: string) => {
+      try {
+        await fetch(controlUrl + "/stage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path, kind: kind || "" }),
+        });
+      } catch {
+        /* 舞台没起也不影响对话框里的展示 */
+      }
+    },
+    [controlUrl],
+  );
+
   /* ───────────────── 发送（打字） ───────────────── */
-  const defaultReply = async (text: string) => {
+  type SayResult = { reply: string; media?: Array<{ kind: string; path: string }> };
+  const defaultReply = async (text: string): Promise<SayResult> => {
     // 文字走控制口的文字脑（同一个人，带工具；不是模型只有语音那边有）。控制口不可达才回一句兼容话。
     try {
       const r = await fetch(controlUrl + "/say", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, clip: clipOn }),
       });
-      const d = (await r.json()) as { ok?: boolean; reply?: string; error?: string };
-      if (d && d.reply) return d.reply;
-      return d && d.error ? `没答上来：${d.error}` : "我这会儿没接上。再说一次试试？";
+      const d = (await r.json()) as {
+        ok?: boolean;
+        reply?: string;
+        error?: string;
+        media?: Array<{ kind: string; path: string }>;
+      };
+      if (d && d.reply) return { reply: d.reply, media: Array.isArray(d.media) ? d.media : undefined };
+      return { reply: d && d.error ? `没答上来：${d.error}` : "我这会儿没接上。再说一次试试？" };
     } catch {
-      return diveUrl ? "控制口没开（文字脑起不来）——语音通道还在，直接说话我听着。" : `我听见了：${text}。`;
+      return { reply: diveUrl ? "控制口没开（文字脑起不来）——语音通道还在，直接说话我听着。" : `我听见了：${text}。` };
     }
   };
+
+  const normalizeSay = (r: string | SayResult): SayResult => (typeof r === "string" ? { reply: r } : r);
+
+  /** 把一条普通回复（可能带媒体）推上消息流 */
+  const pushReply = useCallback(
+    (res: SayResult) => {
+      const body = (res.reply || "……").trim() || "……";
+      const rid = nextId("aris");
+      const medias = (res.media || []).filter((x) => x && x.path);
+      if (medias.length) {
+        setMessages((prev) => [
+          ...prev,
+          ...medias.map((md, i) => ({
+            id: i === 0 ? rid : nextId("aris"),
+            role: "aris" as const,
+            text: i === 0 ? body : "",
+            media: {
+              kind: (md.kind === "video" ? "video" : md.kind === "audio" ? "audio" : "image") as "image" | "video" | "audio",
+              path: md.path,
+            },
+          })),
+        ]);
+      } else {
+        setMessages((prev) => [...prev, { id: rid, role: "aris", text: body }]);
+      }
+      setRevealId(rid);
+      const ms = Math.min(4000, Array.from(body).length * 18 + 700);
+      const id = window.setTimeout(() => {
+        setState(micOnRef.current ? "listening" : "idle");
+      }, ms);
+      timers.current.push(id);
+    },
+    [sfx],
+  );
+
+  /* ───────────────── 探索研究模式（探针式进展 → 万字成稿） ───────────────── */
+  const pollResearch = useCallback(
+    async (rid: string, mid: string) => {
+      for (let i = 0; i < 500; i++) {
+        await wait(1400);
+        try {
+          const r = await fetch(controlUrl + "/research?id=" + encodeURIComponent(rid));
+          const d = (await r.json()) as {
+            ok?: boolean;
+            status?: string;
+            stage?: string;
+            progress?: number;
+            title?: string;
+            text?: string;
+            path?: string;
+            words?: number;
+            score?: number | null;
+            verdict?: string;
+            error?: string;
+          };
+          if (!d || !d.ok) continue;
+          if (d.status === "done") {
+            const doc = {
+              id: rid,
+              title: d.title || "研究稿",
+              text: d.text || "",
+              words: d.words,
+              score: d.score ?? null,
+              verdict: d.verdict,
+              path: d.path,
+            };
+            setMessages((prev) => prev.map((m) => (m.id === mid ? { ...m, text: d.verdict || "稿子写完了。", doc } : m)));
+            docIdsRef.current.add(rid);
+            delete researchWaitRef.current[rid];
+            setState(micOnRef.current ? "listening" : "idle");
+            return;
+          }
+          if (d.status === "failed") {
+            setMessages((prev) => prev.map((m) => (m.id === mid ? { ...m, text: "研究没做成：" + (d.error || "未知原因") } : m)));
+            setState(micOnRef.current ? "listening" : "idle");
+            return;
+          }
+          const pct = Math.round((d.progress || 0) * 100);
+          setMessages((prev) =>
+            prev.map((m) => (m.id === mid ? { ...m, text: `研究进行中 · ${d.stage || "…"}（${pct}%）` } : m)),
+          );
+        } catch {
+          /* 控制口偷懒时重试 */
+        }
+      }
+    },
+    [controlUrl],
+  );
+
+  const startResearch = useCallback(
+    async (q: string) => {
+      const mid = nextId("doc");
+      setState("thinking");
+      setMessages((prev) => [
+        ...prev,
+        { id: mid, role: "aris", text: "开题中…", tag: "research" },
+      ]);
+      try {
+        const r = await fetch(controlUrl + "/research", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ q }),
+        });
+        const d = (await r.json()) as { ok?: boolean; id?: string; error?: string };
+        if (!d.ok || !d.id) {
+          setMessages((prev) => prev.map((m) => (m.id === mid ? { ...m, text: "没开成：" + (d.error || "控制口没回") } : m)));
+          setState(micOnRef.current ? "listening" : "idle");
+          return;
+        }
+        setMessages((prev) => prev.map((m) => (m.id === mid ? { ...m, text: "已开题（" + d.id + "）· 立题中…" } : m)));
+        researchWaitRef.current[d.id] = mid;
+        void pollResearch(d.id, mid);
+      } catch {
+        setMessages((prev) => prev.map((m) => (m.id === mid ? { ...m, text: "控制口不可达，研究没开成。" } : m)));
+        setState(micOnRef.current ? "listening" : "idle");
+      }
+    },
+    [controlUrl, pollResearch],
+  );
 
   const send = useCallback(
     async (raw: string) => {
@@ -991,20 +1287,15 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       sfx("send");
       const uid = nextId("you");
       setMessages((prev) => [...prev, { id: uid, role: "you", text }]);
+      if (researchOn && !onSend) {
+        void startResearch(text);
+        return;
+      }
       setState("thinking");
       try {
-        const reply = await Promise.resolve((onSend ?? defaultReply)(text));
-        const body = (reply || "……").trim() || "……";
-        const rid = nextId("aris");
-        setMessages((prev) => [...prev, { id: rid, role: "aris", text: body }]);
-        setRevealId(rid);
+        const r = await Promise.resolve((onSend ?? defaultReply)(text));
+        pushReply(normalizeSay(r));
         setState("speaking");
-        // 逐字浮现的总时长 + 收尾；到点回到「听」（麦开着）或待机
-        const ms = Array.from(body).length * 18 + 700;
-        const id = window.setTimeout(() => {
-          setState(micOnRef.current ? "listening" : "idle");
-        }, ms);
-        timers.current.push(id);
       } catch {
         const eid = nextId("aris");
         setMessages((prev) => [...prev, { id: eid, role: "aris", text: "我这会儿没接上。再说一次试试？" }]);
@@ -1012,7 +1303,53 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         setState(micOnRef.current ? "listening" : "idle");
       }
     },
-    [onSend, sfx],
+    [onSend, sfx, researchOn, pushReply, startResearch],
+  );
+
+  /* ───────────────── 上传（图/录音/视频丢进对话框） ───────────────── */
+  const uploadFile = useCallback(
+    async (file: File) => {
+      if (!file || upBusy) return;
+      setUpBusy(true);
+      try {
+        const b64 = await new Promise<string>((res, rej) => {
+          const fr = new FileReader();
+          fr.onload = () => res(String(fr.result || ""));
+          fr.onerror = () => rej(new Error("read fail"));
+          fr.readAsDataURL(file);
+        });
+        const r = await fetch(controlUrl + "/media/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: file.name, b64 }),
+        });
+        const d = (await r.json()) as { ok?: boolean; path?: string; kind?: "image" | "video" | "audio"; error?: string };
+        if (!d.ok || !d.path) {
+          setMessages((prev) => [...prev, { id: nextId("aris"), role: "aris", text: "这个文件没传上去：" + (d.error || "未知") }]);
+          return;
+        }
+        const kind = d.kind || "image";
+        const uid = nextId("you");
+        setMessages((prev) => [
+          ...prev,
+          { id: uid, role: "you", text: kind === "audio" ? "（发了段录音）" : kind === "video" ? "（发了段视频）" : "（发了张图）", media: { kind, path: d.path! } },
+        ]);
+        if (kind === "image") {
+          // 图：让文字脑用 see_image 看一眼再说
+          setState("thinking");
+          void (async () => {
+            const res = await defaultReply(`我刚发了一张图，路径：${d.path}。先用 see_image 看一下，然后告诉我你看到了什么、我怎么看。`);
+            pushReply(normalizeSay(res));
+            setState("speaking");
+          })();
+        }
+      } catch {
+        setMessages((prev) => [...prev, { id: nextId("aris"), role: "aris", text: "上传失败（控制口不可达？）" }]);
+      } finally {
+        setUpBusy(false);
+      }
+    },
+    [controlUrl, upBusy, defaultReply, pushReply],
   );
 
   useEffect(
@@ -1078,7 +1415,14 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         models?: { brain?: { base?: string; model?: string }; resolved?: Record<string, { primary?: string | null }> };
         guard?: { mode?: string; calm_ms?: number };
         code?: { enabled?: boolean; provider?: string; model?: string; has_key?: boolean; alive?: boolean; busy?: boolean };
+        research?: { depth?: string; model?: string; voice_clip?: boolean };
+        stage?: { enabled?: boolean; topmost?: boolean; size?: number; radius?: number };
       };
+      setRDepth(String(d.research?.depth || "standard"));
+      setRModel(String(d.research?.model || ""));
+      setStgOn(d.stage?.enabled !== false);
+      setStgTop(d.stage?.topmost !== false);
+      setStgSize(String(d.stage?.size ?? 760));
       setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive, models: d.models });
       setCodeOn(d.code?.enabled !== false);
       setCodeProv(String(d.code?.provider || "deepseek"));
@@ -1145,6 +1489,8 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       models: { brain: { base: brainBase.trim(), model: brainModel.trim() } },
       guard: { mode: guardMode, calm_ms: Math.max(0, Math.min(3000, Number(calmMs) || 0)) },
       code: { enabled: codeOn, provider: codeProv.trim() || "deepseek", model: codeModel.trim() || "deepseek-flash" },
+      research: { depth: rDepth, model: rModel.trim(), voice_clip: clipOn },
+      stage: { enabled: stgOn, topmost: stgTop, size: Math.max(240, Math.min(1600, Number(stgSize) || 760)) },
     };
     if (codeKey.trim()) (patch.code as Record<string, unknown>).api_key = codeKey.trim();
     if (brainKey.trim()) (patch.models as Record<string, Record<string, string>>).brain.api_key = brainKey.trim();
@@ -1180,7 +1526,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     } finally {
       setCfgSaving(false);
     }
-  }, [asrEngine, brainBase, brainKey, brainModel, calmMs, capDraft, codeKey, codeModel, codeOn, codeProv, controlUrl, diveUrl, guardMode, laapDraft, localBargeIn, proDraft, rtFps, rtQuality, rtVideo, rtWidth, specOn, visionBase, visionKey, visionModel, voiceEngine, voiceKey, voiceId, voiceLoud, voiceSpeed, voiceStyle, wsUrl]);
+  }, [asrEngine, brainBase, brainKey, brainModel, calmMs, capDraft, clipOn, codeKey, codeModel, codeOn, codeProv, controlUrl, diveUrl, guardMode, laapDraft, localBargeIn, proDraft, rDepth, rModel, rtFps, rtQuality, rtVideo, rtWidth, specOn, stgOn, stgSize, stgTop, visionBase, visionKey, visionModel, voiceEngine, voiceKey, voiceId, voiceLoud, voiceSpeed, voiceStyle, wsUrl]);
 
   /* ───────────────── 渲染 ───────────────── */
   const theme = SKYDIVE_CHAT_THEME[state];
@@ -1334,21 +1680,62 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             </div>
           ) : (
             <div className="skc-stream" ref={streamRef} aria-live="polite">
-              {messages.map((m) => (
-                <div key={m.id} className="skc-msg" data-role={m.role} data-last={m.id === messages[messages.length - 1].id ? "" : undefined}>
-                  <span className="skc-bubble">{renderText(m)}</span>
-                  {m.tag === "proactive" && <span className="skc-tagchip">主动</span>}
-                  {m.media && (
-                    <span className="skc-media" data-kind={m.media.kind}>
-                      {m.media.kind === "video" ? (
-                        <video src={`${controlUrl}/media?path=${encodeURIComponent(m.media.path)}`} controls playsInline />
-                      ) : (
-                        <img src={`${controlUrl}/media?path=${encodeURIComponent(m.media.path)}`} alt="生成的图" />
-                      )}
-                    </span>
-                  )}
-                </div>
-              ))}
+              {messages.map((m) => {
+                const doc = m.doc;
+                const media = m.media;
+                return (
+                  <div key={m.id} className="skc-msg" data-role={m.role} data-last={m.id === messages[messages.length - 1].id ? "" : undefined}>
+                    {doc ? (
+                      <span className="skc-bubble skc-doc">
+                        <b className="skc-doc-title">{doc.title}</b>
+                        <span className="skc-doc-meta">
+                          {doc.words ? `${doc.words} 字` : ""}
+                          {typeof doc.score === "number" ? ` · 审稿 ${doc.score}/10` : ""}
+                        </span>
+                        {doc.verdict && <span className="skc-doc-verdict">{doc.verdict}</span>}
+                        <span className="skc-doc-body" data-open={docOpen[m.id] ? "" : undefined}>
+                          <Md text={docOpen[m.id] ? doc.text : doc.text.split("\n").slice(0, 10).join("\n")} />
+                        </span>
+                        <button
+                          type="button"
+                          className="skc-doc-btn"
+                          onClick={() => setDocOpen((cur) => ({ ...cur, [m.id]: !cur[m.id] }))}
+                        >
+                          {docOpen[m.id] ? "收起" : "展开全文"}
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="skc-bubble">{renderText(m)}</span>
+                    )}
+                    {m.tag === "proactive" && <span className="skc-tagchip">主动</span>}
+                    {m.tag === "research" && !doc && <span className="skc-tagchip">研究</span>}
+                    {media && (
+                      <span className="skc-media" data-kind={media.kind}>
+                        {media.kind === "video" ? (
+                          <video src={mediaUrl(media.path)} controls playsInline />
+                        ) : media.kind === "audio" ? (
+                          <audio src={mediaUrl(media.path)} controls />
+                        ) : (
+                          <img
+                            src={mediaUrl(media.path)}
+                            alt="图片"
+                            role="button"
+                            tabIndex={0}
+                            title="点一下放到屏幕上"
+                            onClick={() => void stagePath(media.path, "image")}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void stagePath(media.path, "image");
+                            }}
+                          />
+                        )}
+                        <button type="button" className="skc-media-btn" onClick={() => void stagePath(media.path, media.kind)}>
+                          放屏幕上
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
               {live && (
                 <div className="skc-msg skc-msg-live" data-role={live.role} data-live="">
                   <span className="skc-bubble">{live.text}</span>
@@ -1367,6 +1754,56 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             </div>
           )}
 
+          <div className="skc-tools">
+            <button
+              type="button"
+              className="skc-chipbtn"
+              data-on={researchOn ? "" : undefined}
+              aria-pressed={researchOn}
+              title="探索研究模式：立题→取证→分节写作→审稿→修订"
+              onClick={() => setResearchOn((v) => !v)}
+            >
+              深研
+            </button>
+            <button
+              type="button"
+              className="skc-chipbtn"
+              data-on={clipOn ? "" : undefined}
+              aria-pressed={clipOn}
+              title="回复附一段语音录音（wav）"
+              onClick={() =>
+                setClipOn((v) => {
+                  const n = !v;
+                  try {
+                    window.localStorage.setItem("skc_clip", n ? "1" : "0");
+                  } catch {
+                    /* ignore */
+                  }
+                  return n;
+                })
+              }
+            >
+              录音
+            </button>
+            <button type="button" className="skc-chipbtn" disabled={upBusy} title="发图片 / 录音 / 视频" onClick={() => fileRef.current?.click()}>
+              {upBusy ? "上传中…" : "发文件"}
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              className="skc-file"
+              accept="image/*,video/*,audio/*"
+              onChange={(e) => {
+                const f = e.target.files && e.target.files[0];
+                if (f) void uploadFile(f);
+                e.currentTarget.value = "";
+              }}
+            />
+            <span className="skc-tools-hint">
+              {researchOn ? "研究模式：立题→取证→写作→审稿→成稿" : clipOn ? "回复会附一段语音录音" : ""}
+            </span>
+          </div>
+
           <form className="skc-form" onSubmit={onSubmit} autoComplete="off">
             <input
               ref={inputRef}
@@ -1374,7 +1811,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
               type="text"
               value={value}
               maxLength={400}
-              placeholder="说点什么…"
+              placeholder={researchOn ? "抛一个问题，我去查证、写成研究稿…" : "说点什么…"}
               aria-label="输入消息"
               spellCheck={false}
               onChange={(e) => setValue(e.target.value)}
@@ -1872,6 +2309,87 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             <label className="skc-set-row">
               <span>API Key</span>
               <input className="skc-set-in" data-set="code-key" type="password" value={codeKey} placeholder={codeMeta.has_key ? "已保存（不改就留空）" : "不填就用视觉那份 deepseek key"} onChange={(e) => setCodeKey(e.target.value)} spellCheck={false} />
+            </label>
+            <div className="skc-set-sub">探索研究模式</div>
+            <div className="skc-seg" role="radiogroup" aria-label="研究深度" data-seg="research-depth">
+              {[
+                { k: "quick", label: "快研" },
+                { k: "standard", label: "标准" },
+                { k: "deep", label: "深研" },
+              ].map((o) => (
+                <button
+                  key={o.k}
+                  type="button"
+                  role="radio"
+                  aria-checked={rDepth === o.k}
+                  className="skc-segbtn"
+                  data-r-depth={o.k}
+                  data-on={rDepth === o.k ? "" : undefined}
+                  onClick={() => setRDepth(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <label className="skc-set-row">
+              <span>研究模型</span>
+              <select className="skc-set-in skc-sel" data-set="r-model" value={rModel} onChange={(e) => setRModel(e.target.value)}>
+                <option value="">跟随主脑（默认）</option>
+                {Array.from(new Set([rModel, ...(modelOpts.brain || [])].filter(Boolean))).map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="skc-set-sub">无边框舞台（屏幕上直接放图 / 视频 / 录音）</div>
+            <div className="skc-seg" role="radiogroup" aria-label="舞台上屏开关" data-seg="stage-on">
+              {[
+                { k: true, label: "开" },
+                { k: false, label: "关" },
+              ].map((o) => (
+                <button
+                  key={String(o.k)}
+                  type="button"
+                  role="radio"
+                  aria-checked={stgOn === o.k}
+                  className="skc-segbtn"
+                  data-stage-on={o.k ? "1" : "0"}
+                  data-on={stgOn === o.k ? "" : undefined}
+                  onClick={() => setStgOn(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <div className="skc-seg" role="radiogroup" aria-label="舞台是否置顶" data-seg="stage-top">
+              {[
+                { k: true, label: "置顶" },
+                { k: false, label: "不置顶" },
+              ].map((o) => (
+                <button
+                  key={String(o.k)}
+                  type="button"
+                  role="radio"
+                  aria-checked={stgTop === o.k}
+                  className="skc-segbtn"
+                  data-stage-top={o.k ? "1" : "0"}
+                  data-on={stgTop === o.k ? "" : undefined}
+                  onClick={() => setStgTop(o.k)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <label className="skc-set-row">
+              <span>舞台长边 px</span>
+              <input
+                className="skc-set-in"
+                data-set="stage-size"
+                value={stgSize}
+                onChange={(e) => setStgSize(e.target.value)}
+                spellCheck={false}
+              />
             </label>
           </div>
           <footer className="skc-set-foot">

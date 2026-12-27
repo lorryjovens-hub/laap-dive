@@ -26,9 +26,10 @@ HERE = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("LAAP_DIVE_STATE_DIR") or (HERE / "_state"))
 GEN_DIR = Path(os.environ.get("LAAP_DIVE_GEN_DIR") or (STATE / "dive-generated"))
 SHOT_DIR = Path(os.environ.get("LAAP_DIVE_SHOT_DIR") or (STATE / "dive-shots"))
+RESEARCH_DIR = Path(os.environ.get("LAAP_DIVE_RESEARCH_DIR") or (STATE / "dive-research"))
 HOST, PORT = "127.0.0.1", int(os.environ.get("LAAP_DIVE_CONTROL_PORT", "8815"))
 
-_ALLOW_MEDIA_DIRS = [GEN_DIR.resolve(), SHOT_DIR.resolve()]
+_ALLOW_MEDIA_DIRS = [GEN_DIR.resolve(), SHOT_DIR.resolve(), RESEARCH_DIR.resolve()]
 
 # POST /config 存完之后的回调（网关注册：踢一下在线会话，让新设置立刻生效）
 _ON_SAVE: Optional[Callable[[dict], None]] = None
@@ -140,6 +141,23 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, M.models_for(role, refresh=refresh))
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/research", "/api/research"):
+            # 研究模式状态：GET /research?id=r-xxxxxxxx（不给 id 就列最近的）
+            q = urllib.parse.parse_qs(u.query)
+            try:
+                import laap_dive_research as RS  # noqa: PLC0415
+                tid = (q.get("id") or [""])[0]
+                if tid:
+                    return self._send(200, RS.status(tid))
+                return self._send(200, {"ok": True, "items": RS.list_recent(12)})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/stage", "/api/stage"):
+            try:
+                import laap_dive_stage as STG  # noqa: PLC0415
+                return self._send(200, STG.status())
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         if u.path in ("/proactive", "/api/proactive"):
             try:
                 import laap_dive_proactive as P  # noqa: PLC0415
@@ -192,8 +210,14 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 import laap_dive_textbrain as TB  # noqa: PLC0415
                 hist = body.get("history") if isinstance(body.get("history"), list) else None
+                want_clip = bool(body.get("clip"))
+                if not want_clip:
+                    try:
+                        want_clip = bool((S.load().get("research") or {}).get("voice_clip"))
+                    except Exception:  # noqa: BLE001
+                        want_clip = False
                 with _cf.ThreadPoolExecutor(max_workers=1) as ex:
-                    res = ex.submit(TB.ask, text, hist).result(timeout=180)
+                    res = ex.submit(TB.ask, text, hist, True, want_clip).result(timeout=180)
                 return self._send(200, res)
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}", "reply": ""})
@@ -223,6 +247,60 @@ class _Handler(BaseHTTPRequestHandler):
                 patch = {k: v for k, v in patch.items() if k in P.DEFAULTS}
                 S.save({"proactive": patch})
                 return self._send(200, {"ok": True, **P.cfg()})
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/research", "/api/research"):
+            # 开一篇研究（后台跑；进度用 GET /research?id= 轮询，成稿会从 WS 推 research_done）
+            qtext = str(body.get("q") or body.get("question") or "").strip()
+            if not qtext:
+                return self._send(400, {"ok": False, "error": "q 为空"})
+            depth = str(body.get("depth") or "")
+            if not depth:
+                try:
+                    depth = str((S.load().get("research") or {}).get("depth") or "standard")
+                except Exception:  # noqa: BLE001
+                    depth = "standard"
+            try:
+                import laap_dive_research as RS  # noqa: PLC0415
+                r = RS.start(qtext, depth, str(body.get("model") or ""))
+                return self._send(200 if r.get("ok") else 400, r)
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/stage", "/api/stage"):
+            # 无边框上屏：{"path": "..."} → 屏幕上放出来（自动认图片/视频/录音）
+            try:
+                import laap_dive_stage as STG  # noqa: PLC0415
+                r = STG.show(str(body.get("path") or ""), str(body.get("kind") or ""),
+                             str(body.get("title") or ""), int(body.get("size") or 0))
+                return self._send(200 if r.get("ok") else 400, r)
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/stage/hide", "/api/stage/hide"):
+            try:
+                import laap_dive_stage as STG  # noqa: PLC0415
+                return self._send(200, STG.hide())
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/media/upload", "/api/media/upload"):
+            # 用户往对话框里丢的文件（图/录音/视频）：base64 → 存到 GEN_DIR/uploads/，回路径给前端显示
+            try:
+                import base64  # noqa: PLC0415
+                raw = str(body.get("b64") or "")
+                name = str(body.get("name") or "upload.bin")[:80]
+                ext = Path(name).suffix.lower()[:8] or ".bin"
+                if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".wav", ".mp3", ".m4a", ".ogg"):
+                    return self._send(400, {"ok": False, "error": "不支持的格式"})
+                data = base64.b64decode(raw.split(",")[-1])
+                if not data or len(data) > 60 * 1024 * 1024:
+                    return self._send(400, {"ok": False, "error": "空文件或太大（>60MB）"})
+                updir = GEN_DIR / "uploads"
+                updir.mkdir(parents=True, exist_ok=True)
+                stem = "".join(ch for ch in Path(name).stem if ch.isalnum())[:16] or "clip"
+                p = updir / ("up-" + time.strftime("%m%d-%H%M%S") + "-" + stem + ext)
+                p.write_bytes(data)
+                kind = ("image" if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif")
+                        else ("video" if ext in (".mp4", ".webm") else "audio"))
+                return self._send(200, {"ok": True, "path": str(p), "kind": kind})
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         self._send(404, {"ok": False, "error": "not found"})

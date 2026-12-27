@@ -1189,6 +1189,42 @@ def ask_hana(question: str) -> str:
     return a if ok else f"Hana 那边没答上来：{a}"
 
 
+def screen_show(path: str = "", kind: str = "", title: str = "", size: int = 0) -> str:
+    """把一张图 / 一段视频 / 一段录音放到屏幕上（无边框浮层）：lorry 说「放屏幕上 / 展开看 / 放大看看」时用。"""
+    try:
+        import laap_dive_stage as STG  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return f"舞台不可用（{type(exc).__name__}: {exc}）"
+    r = STG.show(str(path or ""), str(kind or ""), str(title or ""), int(size or 0))
+    if not r.get("ok"):
+        return "没能上屏：" + str(r.get("error") or "")
+    name = os.path.basename(str(path))
+    return f"已放到屏幕上（{r.get('kind')}）：{name}。无边框浮层，旁边拖/双击或 Esc 收。"
+
+
+def screen_hide() -> str:
+    """把屏幕上的无边框浮层收起来。"""
+    try:
+        import laap_dive_stage as STG  # noqa: PLC0415
+        STG.hide()
+        return "屏幕上的东西收起来了。"
+    except Exception as exc:  # noqa: BLE001
+        return f"没收成（{type(exc).__name__}）"
+
+
+def deep_research(question: str = "", depth: str = "") -> str:
+    """开一篇研究（后台跑，几分钟）：立题→取证→分节写作→审稿→修订→成稿，成稿完成后会推到对话框。"""
+    try:
+        import laap_dive_research as RS  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return f"研究引擎不可用（{type(exc).__name__}）"
+    r = RS.start(str(question or ""), str(depth or ""), "")
+    if not r.get("ok"):
+        return "没开成：" + str(r.get("error") or "")
+    return (f"开题了（编号 {r.get('id')}）：后台按「立题→取证→分节写作→审稿→修订→成稿」跑，"
+            "大概几分钟；稿子好了会直接推到对话框，不用你再问。")
+
+
 _EX_TOOLS: list[dict] = [
     _fn("see_screen", "看一眼电脑屏幕：截屏并理解画面（屏幕上是什、在做什么、有没有报错）。问「你看下屏幕」时用。",
         {"question": {"type": "string", "description": "想问屏幕上什么（可省）"}}),
@@ -1227,6 +1263,14 @@ _EX_TOOLS: list[dict] = [
         {"prompt": {"type": "string"}}, ["prompt"]),
     _fn("ask_hana", "问 Hana 里的那个完整的 aris（有记忆、会上网、能查）一个难问题（同步等回答，几秒）。",
         {"question": {"type": "string"}}, ["question"]),
+    _fn("screen_show", "把一张图/一段视频/一段录音放到电脑屏幕上（无边框浮层，直接看）。lorry 说「放屏幕上 / 放大看看 / 展开看」时用。",
+        {"path": {"type": "string", "description": "本地文件路径（图/视频/音频）"},
+         "kind": {"type": "string", "enum": ["image", "video", "audio"]},
+         "title": {"type": "string"}, "size": {"type": "integer", "description": "长边像素，默认 760"}}, ["path"]),
+    _fn("screen_hide", "把屏幕上的无边框浮层收起来。", {}),
+    _fn("deep_research", "开一篇学者级的长文研究（后台跑几分钟，成稿推到对话框）：立题→取证→分节写作→审稿→修订。"
+        "lorry 说「深入研究 / 写一篇研究稿 / 帮我做个系统性论证」时用它而不是直接回答。",
+        {"question": {"type": "string"}, "depth": {"type": "string", "enum": ["quick", "standard", "deep"]}}, ["question"]),
 ]
 TOOLS.extend(_EX_TOOLS)
 
@@ -1313,6 +1357,9 @@ _DISPATCH = {
     "generate_image": generate_image,
     "generate_video": generate_video,
     "ask_hana": ask_hana,
+    "screen_show": screen_show,
+    "screen_hide": screen_hide,
+    "deep_research": deep_research,
 }
 
 

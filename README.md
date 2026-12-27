@@ -20,6 +20,9 @@ LAAP-dive 是 LAAP 数字生命体（Aris）在 Windows 桌面上的一个**身�
 | 设置页 | 所有开关都在设置里：语音引擎（自动/云端/本地）、主动观察、LAAP 开关、阈值、密钥 |
 | 本地快捷动作 | 「音量小点」「下一个标签」「放大页面」「滚轮向下」「静音」…… 不调模型、不等桥，毫秒级直做（`app/laap_dive_actions.py`）；30 秒内「再来一点」复用上次动作 |
 | 本地输入兜底 | 小智桥不在时，`click / type_text / press_keys` 落 `laap_dive_input.py`（ctypes SendInput），`screen_snapshot` 退化为屏幕 token；`highlight_text` 用 UIA 找元素 → 蓝框截图 |
+| 探索研究模式 | 「深研」按钮 / `deep_research` 工具：立题 → 分节取证（web_search + 抓原文剪摘录）→ 分节写作（动态上下文：只载入本节相关证据 + 前文一句话要点）→ 审稿 → 定向修订 → 成稿（摘要/参考文献/方法与局限），万字级 md 落盘 `_state/dive-research/` |
+| 无边框舞台 | 图 / 视频 / 录音直接摊在桌面上：`WindowStyle=None + AllowsTransparency + 圆角柔影`，拖哪走哪，双击 / 右键 / Esc 收起（`laap_dive_stage` + `skydive_stage_win`） |
+| 多模态对话 | 气泡里能出图 / 视频 / 录音（`/say` 回 `media`，`clip:true` 把回复合成 wav）；也可把图/录音丢进对话框（`/media/upload`）；图点一下就上屏 |
 
 ## 架构
 
@@ -41,7 +44,7 @@ LAAP-dive 是 LAAP 数字生命体（Aris）在 Windows 桌面上的一个**身�
 ```
 
 - **`:8814`** 网关（WS 语音 + HTTP `/ping`）
-- **`:8815`** 控制口（`/config` `/status` `/tool` `/say` `/history/*` `/screen/*` `/proactive` `/media` …）
+- **`:8815`** 控制口（`/config` `/status` `/tool` `/say` `/history/*` `/screen/*` `/proactive` `/media` `/research` `/stage` `/media/upload` …）
 - **`:8812`** 静态页（`web/dist`，`skydive-ball.html` / `skydive-chat-demo.html`）
 
 ## 快速开始（开发）

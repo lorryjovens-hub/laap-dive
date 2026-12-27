@@ -119,6 +119,28 @@ def _on_task_event(ev: dict) -> None:
         _log("task", f"转发失败 {type(exc).__name__}: {exc}")
 
 
+def _on_push(obj: dict) -> None:
+    """任意事件 → 广播给在线客户端（laap_dive_events.push 的投递端；线程安全）。"""
+    if _LOOP is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_push_raw(obj), _LOOP)
+    except Exception as exc:  # noqa: BLE001
+        _log("push", f"转发失败 {type(exc).__name__}: {exc}")
+
+
+async def _push_raw(obj: dict) -> None:
+    try:
+        msg = json.dumps(obj, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        return
+    for c in list(CLIENTS.values()):
+        try:
+            await c["client"].send(msg)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 async def _push_task_event(ev: dict) -> None:
     msg = {"type": "task", "id": ev.get("id"), "kind": ev.get("kind"), "status": ev.get("status"),
            "goal": str(ev.get("goal") or "")[:120], "summary": str(ev.get("summary") or "")[:300]}
@@ -1090,6 +1112,11 @@ def _health_response(_conn, request) -> Response | None:
 async def main() -> None:
     global _LOOP
     _LOOP = asyncio.get_running_loop()
+    try:
+        import laap_dive_events as _EV  # noqa: PLC0415
+        _EV.set_pusher(_on_push)   # 研究成稿 / 上屏回执 等任意事件 → WS 广播
+    except Exception:  # noqa: BLE001
+        pass
     brain = BRAIN.SlowBrain(on_event=_on_task_event)
     brain.start()
     DT.set_brain(brain)
