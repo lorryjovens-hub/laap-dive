@@ -57,7 +57,7 @@ import laap_dive_brain as BRAIN  # noqa: E402
 import laap_dive_control as CONTROL  # noqa: E402
 import laap_dive_tools as DT  # noqa: E402
 
-LAAP = Path(os.environ.get("LAAP_ROOT") or r"D:\LAAP")
+LAAP = _PATHS.laap_root()
 HOST, PORT = "127.0.0.1", 8814
 UPSTREAM = "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue"
 MODEL = "1.2.6.1"
@@ -239,7 +239,7 @@ def _laap_root() -> Path:
 
     以前只认 LAAP（env 根），装在别人机器上时 _mind() 读不到任何状态 → 等于没注入。
     """
-    cands = [LAAP, Path(r"D:\LAAP")]
+    cands = [LAAP, _PATHS.laap_root(), Path.home() / ".laap" / "laap"]
     for d in cands:
         try:
             if (d / "state" / "self_core" / "invariants.json").exists() or (d / "state" / "self_core").is_dir():
@@ -1099,13 +1099,30 @@ async def handle(client) -> None:
 
 
 def _health_response(_conn, request) -> Response | None:
-    path = getattr(request, "path", "")
-    if path.split("?")[0] in ("/ping", "/health"):
+    path = getattr(request, "path", "") or ""
+    base = path.split("?")[0]
+    if base in ("/ping", "/health"):
         body = json.dumps({"ok": True, "service": "laap-dive-gateway", "model": MODEL, "voice": VOICE,
-                           "ts": time.time()}, ensure_ascii=False).encode("utf-8")
+                           "version": _PATHS.version(), "ts": time.time()}, ensure_ascii=False).encode("utf-8")
         return Response(HTTPStatus.OK, "OK", Headers([("Content-Type", "application/json; charset=utf-8"),
                                                       ("Content-Length", str(len(body))),
                                                       ("Access-Control-Allow-Origin", "*")]), body)
+    # WS 升级（以及其它非探活请求）：要本地令牌。浏览器 WebSocket 带不了自定义头 → 认 ?token=。
+    import urllib.parse as _up  # noqa: PLC0415
+    import laap_dive_auth as _AUTH  # noqa: PLC0415
+    q = _up.parse_qs(_up.urlparse(path).query)
+    tok = (q.get("token") or [""])[0]
+    if not tok:
+        try:
+            tok = request.headers.get("X-Dive-Token") or ""
+        except Exception:  # noqa: BLE001
+            tok = ""
+    if not _AUTH.token_ok(tok):
+        body = json.dumps({"ok": False, "error": "unauthorized：WS 要带 ?token=（见 dive-token.txt）"},
+                          ensure_ascii=False).encode("utf-8")
+        return Response(HTTPStatus.UNAUTHORIZED, "Unauthorized",
+                        Headers([("Content-Type", "application/json; charset=utf-8"),
+                                 ("Content-Length", str(len(body)))]), body)
     return None
 
 
@@ -1188,6 +1205,7 @@ async def main() -> None:
             return {
                 "gateway": f"ws://{HOST}:{PORT}",
                 "pid": os.getpid(),
+                "version": _PATHS.version(),
                 "clients": len(CLIENTS),
                 "capabilities": caps,
                 "tools": len(DT.build_tools(caps)),

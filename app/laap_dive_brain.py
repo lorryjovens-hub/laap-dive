@@ -47,12 +47,18 @@ DONE_REUSE_S = 60.0  # 刚做完的同 goal 复用窗口（防止一句话被说
 
 
 def _python() -> str:
-    """工人用哪个解释器：显式指定（LAAP_DIVE_PYTHON，安装包用自带的）> 开发机 .venv > 当前解释器。"""
+    """工人用哪个解释器：显式指定（LAAP_DIVE_PYTHON，安装包用自带的）> LAAP 本体上的 .venv > 当前解释器。"""
     env = (os.environ.get("LAAP_DIVE_PYTHON") or "").strip()
     if env and Path(env).exists():
         return env
-    cand = Path(r"D:\LAAP\.venv\Scripts\python.exe")
-    return str(cand) if cand.exists() else sys.executable
+    try:
+        import laap_dive_paths as _P  # noqa: PLC0415
+        cand = _P.laap_root() / ".venv" / "Scripts" / "python.exe"
+        if cand.exists():
+            return str(cand)
+    except Exception:  # noqa: BLE001
+        pass
+    return sys.executable
 
 
 def _log(tag: str, msg: str) -> None:

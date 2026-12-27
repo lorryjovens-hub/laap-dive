@@ -25,12 +25,56 @@ APP = Path(__file__).resolve().parent
 _PACK_ROOT = APP.parent            # 独立包根 / 仓库根（两者布局相同：<root>/app）
 
 
+def version() -> str:
+    """产品版本号（仓库根 / 包根的 VERSION 文件，一行）。"""
+    for cand in (APP.parent / "VERSION", APP.parent.parent / "VERSION"):
+        try:
+            v = cand.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+            if v:
+                return v
+        except Exception:  # noqa: BLE001
+            continue
+    return "0.0.0"
+
+
 def state_dir() -> Path:
     """共享家。env 优先（测试 / 隔离），否则 ~/.laap/dive。"""
     env = os.environ.get("LAAP_DIVE_STATE_DIR", "").strip()
     if env:
         return Path(env)
     return Path.home() / ".laap" / "dive"
+
+
+_LAAP_MARKS = (("state", "self_core"), ("laap-nerve",), ("state", "memory_gate"), ("laap",))
+
+
+def _looks_like_laap(p: Path) -> bool:
+    """像不像 LAAP 本体（而不是安装包自己的目录）。"""
+    try:
+        return any((p.joinpath(*m)).is_dir() for m in _LAAP_MARKS)
+    except OSError:
+        return False
+
+
+def laap_root() -> Path:
+    """LAAP 本体在哪儿（共享 key / 模型 / 记忆门 / self_core 用）。
+
+    以前各模块写死 `D:\\LAAP` —— 别人的机器上没这个盘，一切跟 LAAP 本体有关的回退都会走错。
+    现在：env LAAP_ROOT（得像个 LAAP 本体）→ 仓库上一级 → ~/LAAP → ~/.laap/laap → D:/LAAP（存在才用）
+    → 都没有就回 env 或 ~/.laap。找不到也不会炸，调用方自己看 exists。
+    """
+    env = (os.environ.get("LAAP_ROOT") or "").strip()
+    if env and _looks_like_laap(Path(env)):
+        return Path(env)
+    here = Path(__file__).resolve()
+    cands: list[Path] = []
+    if len(here.parents) > 2:
+        cands.append(here.parents[2])
+    cands += [Path.home() / "LAAP", Path.home() / ".laap" / "laap", Path("D:/LAAP")]
+    for c in cands:
+        if _looks_like_laap(c):
+            return c
+    return Path(env) if env else (Path.home() / ".laap")
 
 
 def derived(d: Path) -> dict:

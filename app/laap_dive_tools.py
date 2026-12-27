@@ -22,7 +22,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-LAAP = Path(os.environ.get("LAAP_ROOT") or r"D:\LAAP")
+import laap_dive_paths as _PATHS  # noqa: E402
+
+LAAP = _PATHS.laap_root()
 BRIDGE = os.environ.get("LAAP_BRIDGE_URL", "http://127.0.0.1:18901")
 MEMGATE = os.environ.get("LAAP_MEMORY_GATE", "http://127.0.0.1:11523")
 GATE_TOKEN_FILE = LAAP / "state" / "memory_gate" / "gate.token"
@@ -54,7 +56,7 @@ def _gate_token_paths() -> list[Path]:
     env = (os.environ.get("LAAP_MEMORY_GATE_TOKEN_FILE") or "").strip()
     if env:
         out.append(Path(env))
-    for root in (LAAP, Path(r"D:\LAAP"), Path.home() / ".laap"):
+    for root in (LAAP, Path.home() / ".laap"):
         for rel in ("state/memory_gate/gate.token", "gate.token"):
             p = root / rel
             if p not in out:
@@ -1586,7 +1588,7 @@ def _skill_lookup(name: str) -> str:
     idx = _SKILL_IDX.get("m")
     if not idx:
         idx = {}
-        for root, dirs, files in _os.walk("D:/LAAP/skills"):
+        for root, dirs, files in _os.walk(str(LAAP / "skills")):
             dirs[:] = [x for x in dirs if x not in ("node_modules", ".git", "__pycache__", "assets", "references")]
             if "SKILL.md" in files:
                 idx.setdefault(_os.path.basename(root).lower(), root)

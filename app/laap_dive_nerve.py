@@ -21,11 +21,17 @@ import time
 from pathlib import Path
 from typing import Any
 
-DEFAULT_DIR = r"D:\LAAP\laap-nerve"
+def _default_dir() -> Path:
+    """底板目录：LAAP 本体里那份（以前写死 D:\\LAAP\\laap-nerve）。"""
+    try:
+        import laap_dive_paths as _P  # noqa: PLC0415
+        return _P.laap_root() / "laap-nerve"
+    except Exception:  # noqa: BLE001
+        return Path.home() / ".laap" / "laap-nerve"
 
 
 def _db() -> Path | None:
-    d = Path(os.environ.get("LAAP_NERVE_DATA_DIR") or DEFAULT_DIR)
+    d = Path(os.environ.get("LAAP_NERVE_DATA_DIR") or _default_dir())
     p = d / "board.db"
     return p if p.exists() else None
 

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import laap_dive_settings as S
+import laap_dive_auth as AUTH
 
 HERE = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("LAAP_DIVE_STATE_DIR") or (HERE / "_state"))
@@ -49,13 +50,31 @@ class _Handler(BaseHTTPRequestHandler):
         return  # 安静
 
     # ── helpers ──
+    def _origin(self) -> str:
+        """允许的页面来源回显（不再是 *）：陌生 Origin 不回 ACAO，浏览器就看不到响应。"""
+        o = (self.headers.get("Origin") or "").strip()
+        return o if o and AUTH.origin_ok(o) else ""
+
+    def _auth_ok(self) -> bool:
+        """令牌：X-Dive-Token 头，或 ?token= 查询串（<img src> 这类带不了头）；Origin 必须在白名单。"""
+        if not AUTH.origin_ok(self.headers.get("Origin")):
+            return False
+        tok = self.headers.get("X-Dive-Token") or ""
+        if not tok:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            tok = (q.get("token") or [""])[0]
+        return AUTH.token_ok(tok)
+
     def _send(self, code: int, obj: Any) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "content-type")
+        o = self._origin()
+        if o:
+            self.send_header("Access-Control-Allow-Origin", o)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "content-type, x-dive-token")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
@@ -71,9 +90,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ── verbs ──
     def do_OPTIONS(self):  # noqa: N802
+        o = (self.headers.get("Origin") or "").strip()
+        if o and not AUTH.origin_ok(o):
+            return self._send(403, {"ok": False, "error": "origin not allowed"})
         self._send(200, {"ok": True})
 
     def do_GET(self):  # noqa: N802
+        if not self._auth_ok():
+            return self._send(401, {"ok": False, "error": "unauthorized：需要 X-Dive-Token（见 dive-token.txt）"})
         u = urllib.parse.urlparse(self.path)
         if u.path in ("/config", "/api/config"):
             return self._send(200, {"ok": True, **S.public_view()})
@@ -187,6 +211,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):  # noqa: N802
+        if not self._auth_ok():
+            return self._send(401, {"ok": False, "error": "unauthorized：需要 X-Dive-Token（见 dive-token.txt）"})
         u = urllib.parse.urlparse(self.path)
         body = self._body()
         if u.path in ("/config", "/api/config"):
@@ -404,7 +430,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        o = self._origin()
+        if o:
+            self.send_header("Access-Control-Allow-Origin", o)
+            self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(data)
 

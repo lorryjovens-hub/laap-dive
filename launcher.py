@@ -167,7 +167,11 @@ def _launcher_alive() -> int:
 
 def cmd_status() -> int:
     pids = _read_pids()
-    print("LAAP-dive 状态")
+    try:
+        _ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    except Exception:  # noqa: BLE001
+        _ver = ""
+    print(f"LAAP-dive 状态  v{_ver}" if _ver else "LAAP-dive 状态")
     print(f"  网关 8814   : {'在听' if listening(GW_PORT) else '没起'}  {_ping(GW_PORT) if listening(GW_PORT) else ''}")
     print(f"  静态 8812   : {'在听' if listening(WEB_PORT) else '没起'}")
     print(f"  控制口 8815 : {'在听' if listening(CTRL_PORT) else '没起'}")

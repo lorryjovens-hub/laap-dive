@@ -44,15 +44,22 @@ def _robocopy(src: Path, dst: Path) -> None:
 
 
 def default_settings() -> dict:
-    caps = {k: True for k in ("vision", "camera", "browser", "brain", "recipes", "image", "video", "hana", "pi")}
-    return {
-        "capabilities": caps,
-        "vision": {"base": "https://api.deepseek.com/v1", "model": "deepseek-flash", "api_key": ""},
-        "voice": {"api_key": ""},
-        "gateway": {"ws_url": "ws://127.0.0.1:8814", "control_url": "http://127.0.0.1:8815"},
-        "hana": {"base": "", "token": ""},
-        "browser": {"headless": False},
-    }
+    """包里的默认设置：直接取 app 里的 DEFAULTS（单一出处，新加的能力开关才会同步）。"""
+    try:
+        if str(APP) not in sys.path:
+            sys.path.insert(0, str(APP))
+        import laap_dive_settings as _S  # noqa: PLC0415
+        return json.loads(json.dumps(_S.DEFAULTS, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        caps = {k: True for k in ("vision", "camera", "browser", "brain", "recipes", "image", "video", "hana", "pi")}
+        return {
+            "capabilities": caps,
+            "vision": {"base": "https://api.deepseek.com/v1", "model": "deepseek-flash", "api_key": ""},
+            "voice": {"api_key": ""},
+            "gateway": {"ws_url": "ws://127.0.0.1:8814", "control_url": "http://127.0.0.1:8815"},
+            "hana": {"base": "", "token": ""},
+            "browser": {"headless": False},
+        }
 
 
 SECRET_TEXT_SUFFIX = {".json", ".py", ".txt", ".cmd", ".ps1", ".md", ".js", ".ts", ".html", ".css", ".ya?ml", ".ini"}
@@ -162,8 +169,10 @@ def build(out: Path, python_src: Path | None, zip_out: bool = False) -> None:
     _robocopy(WEB_DIST, web_dir)
     print("  web: 已拷")
 
-    # 4) launcher
+    # 4) launcher + VERSION
     shutil.copy2(ROOT / "launcher.py", out / "launcher.py")
+    if (ROOT / "VERSION").exists():
+        shutil.copy2(ROOT / "VERSION", out / "VERSION")
 
     # 5) _state：**只放一个空模板**，绝不带开发机上的真设置。
     # 以前这里是「已有就不覆盖」→ 上一次跑过的 _state/dive-settings.json（含语音 key、

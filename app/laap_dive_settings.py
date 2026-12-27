@@ -19,8 +19,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import laap_dive_paths as _PATHS
+
 HERE = Path(__file__).resolve().parent
-LAAP = Path(os.environ.get("LAAP_ROOT") or r"D:\LAAP")
+LAAP = _PATHS.laap_root()
 SETTINGS_FILE = Path(os.environ.get("LAAP_DIVE_SETTINGS") or (HERE / "_state" / "dive-settings.json"))
 
 DEFAULTS: Dict[str, Any] = {
@@ -226,6 +228,7 @@ def public_view() -> Dict[str, Any]:
         "research": dict(d.get("research") or {}),
         "stage": dict(d.get("stage") or {}),
         "hot": dict(d.get("hot") or {}),
+        "version": _PATHS.version(),
     }
 
 

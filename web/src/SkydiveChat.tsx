@@ -191,6 +191,30 @@ export interface SkydiveChatProps {
 let msgSeq = 0;
 const nextId = (p: string) => `${p}-${Date.now()}-${msgSeq++}`;
 
+/** 本地令牌：悬浮球窗口打开页面时 URL 上带 ?token=…；之后每个请求带 X-Dive-Token，WS 带 ?token=。 */
+const diveToken: string = (() => {
+  try {
+    const q = new URLSearchParams(window.location.search).get("token") || "";
+    if (q) {
+      window.localStorage.setItem("skc_token", q);
+      return q;
+    }
+    return window.localStorage.getItem("skc_token") || "";
+  } catch {
+    return "";
+  }
+})();
+
+const withToken = (url: string) =>
+  diveToken ? url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(diveToken) : url;
+
+/** 调控制口（8815）一律走它：自动带 X-Dive-Token。 */
+const apiFetch = (url: string, init?: RequestInit) =>
+  fetch(url, {
+    ...init,
+    headers: { ...(init && init.headers ? (init.headers as Record<string, string>) : {}), ...(diveToken ? { "X-Dive-Token": diveToken } : {}) },
+  });
+
 /* ── 轻量 Markdown + 数学公式(KaTeX) + 图(Mermaid) 渲染（研究成稿 / 长回答用） ── */
 const MATH_RE = /(\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$\$[\s\S]+?\$\$|\$[^$\n]{1,130}?\$)/;
 let _mmdReady = false;
@@ -576,6 +600,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [stgSize, setStgSize] = useState("760");
   const [hotOn, setHotOn] = useState(true);
   const [cfgMsg, setCfgMsg] = useState("");
+  const [appVer, setAppVer] = useState("");
   const [cfgSaving, setCfgSaving] = useState(false);
   // 透明窗口（pywebview 悬浮球）里 backdrop-filter 会把背后没内容的地方渲成一块白（WebView2 的透明背景
   // 没有 backdrop 可 blur → 拖出一块白矩形）。那是「边缘割裂感」的真因。窗口模式下去掉磨砂、改用实底。
@@ -604,7 +629,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     async (y: number, m: number) => {
       setCalErr("");
       try {
-        const r = await fetch(`${controlUrl}/history/month?y=${y}&m=${m}`);
+        const r = await apiFetch(`${controlUrl}/history/month?y=${y}&m=${m}`);
         const d = (await r.json()) as { ok?: boolean; days?: Record<string, CalDayInfo> };
         setCalDays(d && d.ok ? d.days || {} : {});
         if (!d || !d.ok) setCalErr("月视图没取到");
@@ -623,7 +648,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       setCalBusy(true);
       setCalErr("");
       try {
-        const r = await fetch(`${controlUrl}/history/day?d=${d}`);
+        const r = await apiFetch(`${controlUrl}/history/day?d=${d}`);
         const j = (await r.json()) as { ok?: boolean; items?: CalItem[] };
         setCalItems(j && j.ok ? j.items || [] : []);
         if (!j || !j.ok) setCalErr("当天记录没取到");
@@ -959,7 +984,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
               docIdsRef.current.add(rid);
               void (async () => {
                 try {
-                  const r = await fetch(controlUrl + "/research?id=" + encodeURIComponent(rid));
+                  const r = await apiFetch(controlUrl + "/research?id=" + encodeURIComponent(rid));
                   const d = (await r.json()) as { ok?: boolean; title?: string; text?: string; words?: number; score?: number | null; verdict?: string; path?: string };
                   if (d && d.ok && d.text) {
                     setMessages((prev) => [
@@ -990,7 +1015,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
 
           const connect = () => {
             if (dead) return;
-            const sock = new WebSocket(wsUrl);
+            const sock = new WebSocket(withToken(wsUrl));
             sock.binaryType = "arraybuffer";
             sock.onmessage = onMessage;
             sock.onopen = () => {
@@ -1274,12 +1299,12 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   }, [messages, state, revealId, live]);
 
   /* ───────────────── 媒体跨端共用 ───────────────── */
-  const mediaUrl = useCallback((p: string) => `${controlUrl}/media?path=${encodeURIComponent(p)}`, [controlUrl]);
+  const mediaUrl = useCallback((p: string) => withToken(`${controlUrl}/media?path=${encodeURIComponent(p)}`), [controlUrl]);
   /** 把一段图/视频/录音放到屏幕上（无边框舞台） */
   const stagePath = useCallback(
     async (path: string, kind?: string) => {
       try {
-        await fetch(controlUrl + "/stage", {
+        await apiFetch(controlUrl + "/stage", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ path, kind: kind || "" }),
@@ -1298,7 +1323,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       if (!svg) return;
       try {
         const dataUrl = await svgToPng(svg);
-        const r = await fetch(controlUrl + "/media/upload", {
+        const r = await apiFetch(controlUrl + "/media/upload", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ b64: dataUrl, name: "diagram.png" }),
@@ -1318,7 +1343,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const defaultReply = async (text: string): Promise<SayResult> => {
     // 文字走控制口的文字脑（同一个人，带工具；不是模型只有语音那边有）。控制口不可达才回一句兼容话。
     try {
-      const r = await fetch(controlUrl + "/say", {
+      const r = await apiFetch(controlUrl + "/say", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, clip: clipOn }),
@@ -1376,7 +1401,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       for (let i = 0; i < 500; i++) {
         await wait(1400);
         try {
-          const r = await fetch(controlUrl + "/research?id=" + encodeURIComponent(rid));
+          const r = await apiFetch(controlUrl + "/research?id=" + encodeURIComponent(rid));
           const d = (await r.json()) as {
             ok?: boolean;
             status?: string;
@@ -1433,7 +1458,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         { id: mid, role: "aris", text: "开题中…", tag: "research" },
       ]);
       try {
-        const r = await fetch(controlUrl + "/research", {
+        const r = await apiFetch(controlUrl + "/research", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ q }),
@@ -1494,7 +1519,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
           fr.onerror = () => rej(new Error("read fail"));
           fr.readAsDataURL(file);
         });
-        const r = await fetch(controlUrl + "/media/upload", {
+        const r = await apiFetch(controlUrl + "/media/upload", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name: file.name, b64 }),
@@ -1565,7 +1590,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const loadModels = useCallback(
     async (role: string, refresh = false) => {
       try {
-        const r = await fetch(controlUrl + "/models?role=" + encodeURIComponent(role) + (refresh ? "&refresh=1" : ""));
+        const r = await apiFetch(controlUrl + "/models?role=" + encodeURIComponent(role) + (refresh ? "&refresh=1" : ""));
         const d = (await r.json()) as { ok?: boolean; models?: string[] };
         if (d && Array.isArray(d.models)) {
           setModelOpts((prev) => ({ ...prev, [role]: d.models as string[] }));
@@ -1581,7 +1606,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const openExt = useCallback(
     (url: string) => {
       try {
-        void fetch(controlUrl + "/open", {
+        void apiFetch(controlUrl + "/open", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ url }),
@@ -1602,7 +1627,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       if (devs.length) setMicDevices(devs.map((d) => ({ id: d.deviceId, label: d.label || "（未命名设备）" })));
     } catch { /* ignore */ }
     try {
-      const r = await fetch(controlUrl + "/config");
+      const r = await apiFetch(controlUrl + "/config");
       const d = (await r.json()) as {
         capabilities?: Record<string, boolean>;
         vision?: { base?: string; model?: string; has_key?: boolean };
@@ -1615,6 +1640,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         research?: { depth?: string; model?: string; voice_clip?: boolean };
         stage?: { enabled?: boolean; topmost?: boolean; size?: number; radius?: number };
         hot?: { enabled?: boolean };
+        version?: string;
       };
       setRDepth(String(d.research?.depth || "standard"));
       setRModel(String(d.research?.model || ""));
@@ -1622,6 +1648,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       setStgTop(d.stage?.topmost !== false);
       setStgSize(String(d.stage?.size ?? 760));
       setHotOn(d.hot?.enabled !== false);
+      setAppVer(String(d.version || ""));
       setCfgMeta({ vision: d.vision, voice: d.voice, laap: d.laap, proactive: d.proactive, models: d.models });
       setCodeOn(d.code?.enabled !== false);
       setCodeProv(String(d.code?.provider || "deepseek"));
@@ -1698,7 +1725,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     if (voiceKey.trim()) (patch.voice as Record<string, unknown>).api_key = voiceKey.trim();
     if (wsUrl.trim() && wsUrl.trim() !== diveUrl) patch.gateway = { ws_url: wsUrl.trim() };
     try {
-      const r = await fetch(controlUrl + "/config", {
+      const r = await apiFetch(controlUrl + "/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
@@ -2651,6 +2678,11 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             <span className="skc-set-msg" aria-live="polite">
               {cfgMsg}
             </span>
+            {appVer && (
+              <span className="skc-ver" title="LAAP-dive 版本">
+                v{appVer}
+              </span>
+            )}
           </footer>
         </section>
       )}

@@ -56,7 +56,11 @@ def _laap_root() -> Path:
     env = (os.environ.get("LAAP_ROOT") or "").strip()
     if env:
         cands.append(Path(env))
-    cands.append(Path(r"D:\LAAP"))
+    try:
+        import laap_dive_paths as _P  # noqa: PLC0415
+        cands.append(_P.laap_root())
+    except Exception:  # noqa: BLE001
+        pass
     cands.append(Path.home() / ".laap" / "laap")
     for d in cands:
         try:
@@ -64,7 +68,7 @@ def _laap_root() -> Path:
                 return d
         except Exception:  # noqa: BLE001
             continue
-    return cands[0] if cands else Path(r"D:\LAAP")
+    return cands[0] if cands else Path.home() / ".laap" / "laap"
 
 
 def _read_json(p: Path) -> Any:

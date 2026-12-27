@@ -1,7 +1,7 @@
 {
   "name": "laap-dive-web",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "LAAP-dive frontend: Skydive floating orb + chat panel (React + Vite)",
   "type": "module",
   "scripts": {

@@ -64,7 +64,7 @@ def _gate_token() -> str:
     t = _os.environ.get("LAAP_GATE_TOKEN") or ""
     if t:
         return t.strip()
-    for p in (r"D:\LAAP\state\memory_gate\gate.token", "D:/LAAP/state/memory_gate/gate.token"):
+    for p in _gate_token_paths():
         try:
             s = open(p, encoding="utf-8").read().strip()
             if s:
@@ -72,6 +72,22 @@ def _gate_token() -> str:
         except OSError:
             pass
     return ""
+
+
+def _gate_token_paths():
+    """记忆门钥匙候选：LAAP 本体 / ~/.laap（以前写死 D:\\LAAP，别的机器上没有）。"""
+    out = []
+    try:
+        import laap_dive_paths as _P  # noqa: PLC0415
+        roots = [_P.laap_root(), Path.home() / ".laap"]
+    except Exception:  # noqa: BLE001
+        roots = [Path.home() / ".laap"]
+    for r in roots:
+        for rel in (("state", "memory_gate", "gate.token"), ("memory_gate", "gate.token")):
+            p = Path(r).joinpath(*rel)
+            if p not in out:
+                out.append(p)
+    return out
 
 
 def vault_turns_between(t0: float, t1: float, limit: int = 800) -> List[Dict[str, Any]]:

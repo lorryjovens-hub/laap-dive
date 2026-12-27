@@ -132,9 +132,18 @@ def _sensevoice_candidates() -> list[Path]:
     而模型是装在本机 D:\\LAAP\\models 里的——只认 LAAP_ROOT 会让包版看不到模型。
     """
     out: list[Path] = []
-    root = os.environ.get("LAAP_ROOT") or r"D:\LAAP"
-    for p in (Path(root) / "models" / "sense-voice", Path(r"D:\LAAP\models\sense-voice"),
-              Path.home() / ".laap" / "models" / "sense-voice"):
+    roots: list[Path] = []
+    env_root = (os.environ.get("LAAP_ROOT") or "").strip()
+    if env_root:
+        roots.append(Path(env_root))
+    try:
+        import laap_dive_paths as _P  # noqa: PLC0415
+        roots.append(_P.laap_root())
+    except Exception:  # noqa: BLE001
+        pass
+    roots.append(Path.home() / ".laap")
+    for r in roots:
+        p = r / "models" / "sense-voice"
         if p not in out:
             out.append(p)
     return out

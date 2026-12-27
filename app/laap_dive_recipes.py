@@ -28,7 +28,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 HERE = Path(__file__).resolve().parent
-LAAP = Path(os.environ.get("LAAP_ROOT") or r"D:\LAAP")
+try:
+    import laap_dive_paths as _P  # noqa: PLC0415
+    LAAP = _P.laap_root()
+except Exception:  # noqa: BLE001
+    LAAP = Path.home() / ".laap"
 RECIPE_FILE = Path(os.environ.get("LAAP_DIVE_RECIPES") or (HERE / "_state" / "dive-recipes.json"))
 _LOCK = threading.RLock()
 

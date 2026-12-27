@@ -100,8 +100,12 @@ def _find_cli() -> str:
         Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "cli.js",
         Path.home() / "AppData" / "Roaming" / "npm" / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "cli.js",
         Path("C:/Users/user/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
-        Path("D:/LAAP/pi/pi-windows-x64/pi.exe"),
     ]
+    try:
+        import laap_dive_paths as _P  # noqa: PLC0415
+        cands.append(_P.laap_root() / "pi" / "pi-windows-x64" / "pi.exe")
+    except Exception:  # noqa: BLE001
+        pass
     for c in cands:
         try:
             if c.exists():
@@ -120,6 +124,15 @@ def _pi_cmd() -> List[str]:
     return [cli]
 
 
+def _laap_llm_keys() -> Path:
+    """LAAP 本体的钥匙箱（没装 LAAP 本体的机器上不存在——调用方会看 exists）。"""
+    try:
+        import laap_dive_paths as _P  # noqa: PLC0415
+        return _P.laap_root() / "_state" / "llm_keys.json"
+    except Exception:  # noqa: BLE001
+        return Path.home() / ".laap" / "llm_keys.json"
+
+
 def _api_key(cfg: dict) -> str:
     """key 的优先序：设置页填的 → llm_keys.json（LAAP 的钥匙箱）→ 环境变量 → 视觉 key 兜底。
 
@@ -128,7 +141,7 @@ def _api_key(cfg: dict) -> str:
     """
     if cfg.get("api_key"):
         return cfg["api_key"]
-    for p in (Path(r"D:\LAAP\_state\llm_keys.json"), _state_dir() / "llm_keys.json"):
+    for p in (_laap_llm_keys(), _state_dir() / "llm_keys.json"):
         try:
             k = json.loads(p.read_text("utf-8")).get("DEEPSEEK_API_KEY")
             if k:

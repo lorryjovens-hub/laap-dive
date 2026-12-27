@@ -33,6 +33,14 @@ def _log(tag: str, msg: str) -> None:
         pass
 
 
+def _laap_root() -> Path:
+    try:
+        import laap_dive_paths as _P  # noqa: PLC0415
+        return _P.laap_root()
+    except Exception:  # noqa: BLE001
+        return Path.home() / ".laap"
+
+
 def _full_laap_roots() -> list[str]:
     """「完整 LAAP 环境」在哪：laap_plugins / laap_agent_pro / laap.coder 的根。
 
@@ -50,7 +58,7 @@ def _full_laap_roots() -> list[str]:
     pkg = HERE.parent
     for base in (pkg, Path(os.environ.get("LAAP_ROOT") or pkg)):
         cands += [base / "kit" / "laap-hardware", base / "laap-hardware"]
-    cands.append(Path(r"D:\LAAP\laap-hardware"))
+    cands.append(_laap_root() / "laap-hardware")
     out: list[str] = []
     for c in cands:
         if c.is_dir() and (c / "laap_plugins").is_dir() and str(c) not in out:
@@ -62,7 +70,7 @@ def _bootstrap() -> None:
     paths: list[str] = []
     for hw in _full_laap_roots():
         paths += [hw, str(Path(hw).parent)]      # hw 里是 laap_plugins/laap_paths，父级里是 laap 包
-    paths += [str(HERE), r"D:\LAAP"]
+    paths += [str(HERE), str(_laap_root())]
     for p in reversed(paths):
         if p not in sys.path:
             sys.path.insert(0, p)
@@ -181,7 +189,7 @@ def run_pi(goal: str) -> tuple[bool, str, dict]:
         return False, "找不到 PI CLI（@earendil-works/pi-coding-agent/dist/cli.js）。", {}
     key = ""
     try:
-        key = str(json.loads(Path(r"D:\LAAP\_state\llm_keys.json").read_text("utf-8")).get("DEEPSEEK_API_KEY") or "")
+        key = str(json.loads((_laap_root() / "_state" / "llm_keys.json").read_text("utf-8")).get("DEEPSEEK_API_KEY") or "")
     except Exception:  # noqa: BLE001
         pass
     work = WORK_DIR

@@ -34,6 +34,17 @@ URL = "http://127.0.0.1:8812/skydive-ball.html"
 # WebView2 有磁盘缓存：同一个 URL 会拿上次的 html（里面引用的还是旧 js 文件名）→
 # 更新后看到的还是旧界面。启动时带个时间戳查询串，强制拿新的。
 URL = URL + "?v=" + str(int(__import__("time").time()))
+
+# 本地令牌：控制口 8815 / 网关 8814 要令牌（防浏览器里别的网页来调）。窗口打开时把它带在 URL 上，
+# 页面自己从 location.search 拿（之后每个 fetch 带 X-Dive-Token，WS 带 ?token=）。
+try:
+    _app_dir = str(Path(__file__).resolve().parent)
+    if _app_dir not in sys.path:
+        sys.path.insert(0, _app_dir)
+    import laap_dive_auth as _AUTH  # noqa: PLC0415
+    URL = URL + "&token=" + _AUTH.ensure_token()
+except Exception:  # noqa: BLE001
+    pass
 W, H = 430, 700        # 展开（聊天框 + 球）
 SET_W, SET_H = 600, 860  # 设置页：整个窗口变宽变高（苹果味的大面板）
 BALL = 220             # 收起（只有球）
