@@ -471,6 +471,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [docOpen, setDocOpen] = useState<Record<string, boolean>>({});
   /** 上传（图片/录音/视频丢进对话框）忙不忙 */
   const [upBusy, setUpBusy] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   /** 已经上屏过的研究编号（轮询 + WS 两条路去重） */
   const docIdsRef = useRef<Set<string>>(new Set());
@@ -1498,7 +1499,16 @@ export default function SkydiveChat(props: SkydiveChatProps) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name: file.name, b64 }),
         });
-        const d = (await r.json()) as { ok?: boolean; path?: string; kind?: "image" | "video" | "audio"; error?: string };
+        const d = (await r.json()) as {
+          ok?: boolean;
+          path?: string;
+          kind?: "image" | "video" | "audio";
+          error?: string;
+          preview?: string;
+          frames?: string[];
+          duration_s?: number;
+          text?: string;
+        };
         if (!d.ok || !d.path) {
           setMessages((prev) => [...prev, { id: nextId("aris"), role: "aris", text: "这个文件没传上去：" + (d.error || "未知") }]);
           return;
@@ -1514,6 +1524,18 @@ export default function SkydiveChat(props: SkydiveChatProps) {
           setState("thinking");
           void (async () => {
             const res = await defaultReply(`我刚发了一张图，路径：${d.path}。先用 see_image 看一下，然后告诉我你看到了什么、我怎么看。`);
+            pushReply(normalizeSay(res));
+            setState("speaking");
+          })();
+        } else if (kind === "video") {
+          // 视频：后端抽了 3 帧拼成预览图，让文字脑看一下再说话
+          setState("thinking");
+          const dur = d.duration_s ? `${d.duration_s} 秒` : "一段";
+          const look = d.preview || (d.frames && d.frames[0]) || d.path;
+          void (async () => {
+            const res = await defaultReply(
+              `我刚发了一段视频（${dur}），路径：${d.path}。这是从视频里抽的帧图：${look}。先用 see_image 看一下，然后告诉我里面发生了什么。`,
+            );
             pushReply(normalizeSay(res));
             setState("speaking");
           })();
@@ -1728,7 +1750,23 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   return (
     <div
       ref={rootRef}
-      className={`skc-root${fixed ? " skc-fixed" : ""}${className ? ` ${className}` : ""}`}
+      onDragOver={(e) => {
+        if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+          e.preventDefault();
+          if (!dragOver) setDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragOver(false);
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          e.preventDefault();
+          setDragOver(false);
+          void uploadFile(e.dataTransfer.files[0]);
+        }
+      }}
+      className={`skc-root${fixed ? " skc-fixed" : ""}${className ? ` ${className}` : ""}${dragOver ? " skc-drop" : ""}`}
       data-state={state}
       data-open={open ? "" : undefined}
       data-skc-mic={micOn ? "mic" : "sim"}

@@ -1595,3 +1595,27 @@ button.skc-cal-cell:hover {
 .skc-mmd:hover > .skc-media-btn {
   opacity: 1;
 }
+
+/* 拖文件进来：面板虚线高亮 + 提示 */
+.skc-root.skc-drop .skc-panel {
+  outline: 2px dashed color-mix(in srgb, var(--skc-accent, #a8e3df) 75%, transparent);
+  outline-offset: -6px;
+}
+.skc-root.skc-drop .skc-panel::after {
+  content: "松手就上传";
+  position: absolute;
+  left: 50%;
+  top: 14px;
+  transform: translateX(-50%);
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(10, 12, 20, 0.78);
+  border: 1px solid color-mix(in srgb, var(--skc-accent, #a8e3df) 55%, transparent);
+  color: var(--skc-ink, #e9e5f6);
+  font-size: 11.5px;
+  pointer-events: none;
+  z-index: 5;
+}
+.skc-panel {
+  position: relative;
+}
