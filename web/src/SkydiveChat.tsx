@@ -311,8 +311,8 @@ function mdInline(s: string): ReactNode[] {
       else if (p.startsWith("$$") && p.endsWith("$$")) nodes.push(tex(p.slice(2, -2), true));
       else if (p.startsWith("$") && p.endsWith("$") && p.length > 2) {
         const inner = p.slice(1, -1);
-        // 货币的 $5 与 $6 不误判：内容里出现过字母/反斜杠/上下标才当公式
-        if (/[A-Za-z\^_=]/.test(inner)) nodes.push(tex(inner, false));
+        // 货币的 $5 到 $6 不误判：内容里带运算符/命令，或就是 x / x1 这种单 token，才当公式
+        if (/[\\^_=+\-*/<>()]/.test(inner) || /^[A-Za-z][A-Za-z0-9]{0,3}$/.test(inner.trim())) nodes.push(tex(inner, false));
         else nodes.push(p);
       } else nodes.push(p);
     }
