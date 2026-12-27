@@ -54,14 +54,6 @@ const CAP_ITEMS: Array<{ key: string; label: string; hint: string }> = [
   { key: "proactive", label: "主动观察", hint: "盯着屏幕，该说话时说一句" },
 ];
 
-/** 多模态模型渠道：点一下就把 base/model 填好，「去申请」用系统浏览器打开申请页。 */
-const VISION_PROVIDERS: Array<{ name: string; base: string; model: string; apply: string; hint: string }> = [
-  { name: "DeepSeek", base: "https://api.deepseek.com/v1", model: "deepseek-flash", apply: "https://platform.deepseek.com/api_keys", hint: "现在用的就是这个" },
-  { name: "火山方舟", base: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-seed-1-6-vision", apply: "https://console.volcengine.com/ark", hint: "豆包多模态，国内快" },
-  { name: "硅基流动", base: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-VL-72B-Instruct", apply: "https://cloud.siliconflow.cn/account/ak", hint: "开源视觉模型多" },
-  { name: "智谱", base: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4v-flash", apply: "https://open.bigmodel.cn/usercenter/apikeys", hint: "glm-4v-flash 免费额度" },
-  { name: "OpenRouter", base: "https://openrouter.ai/api/v1", model: "google/gemini-2.5-flash", apply: "https://openrouter.ai/keys", hint: "一家通吃多家模型" },
-];
 
 export const SKYDIVE_CHAT_THEME: Record<SkydiveChatState, { label: string; en: string; tint: string }> = {
   idle: { label: "待机", en: "idle", tint: "#a8e3df" },
@@ -284,6 +276,8 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   const [voiceSpeed, setVoiceSpeed] = useState("0");
   const [voiceLoud, setVoiceLoud] = useState("0");
   const [voices, setVoices] = useState<Array<{ id: string; name: string; hint: string }>>([]);
+  const [providers, setProviders] = useState<Array<{ name: string; base: string; model: string; apply: string; hint: string }>>([]);
+  const [modelOpts, setModelOpts] = useState<Record<string, string[]>>({});
   const [styles, setStyles] = useState<Array<{ id: string; name: string; hint: string }>>([]);
   const [laapDraft, setLaapDraft] = useState<{ bridge: boolean; skills: boolean; prefs: boolean }>({ bridge: true, skills: true, prefs: true });
   const [proDraft, setProDraft] = useState<{ enabled: boolean; deep: boolean; judge: boolean }>({ enabled: true, deep: false, judge: true });
@@ -1033,6 +1027,22 @@ export default function SkydiveChat(props: SkydiveChatProps) {
     void send(value);
   };
 
+  /* ────── 模型清单下拉：后端用当前 base+key 去问 /models（拿不到就回兜底候选） ── */
+  const loadModels = useCallback(
+    async (role: string, refresh = false) => {
+      try {
+        const r = await fetch(controlUrl + "/models?role=" + encodeURIComponent(role) + (refresh ? "&refresh=1" : ""));
+        const d = (await r.json()) as { ok?: boolean; models?: string[] };
+        if (d && Array.isArray(d.models)) {
+          setModelOpts((prev) => ({ ...prev, [role]: d.models as string[] }));
+        }
+      } catch {
+        /* 取不到就保持旧列表 */
+      }
+    },
+    [controlUrl],
+  );
+
   /* ────── 设置页里的「去申请」：请控制口用系统浏览器打开申请页 ── */
   const openExt = useCallback(
     (url: string) => {
@@ -1102,6 +1112,10 @@ export default function SkydiveChat(props: SkydiveChatProps) {
       setVoiceLoud(String(vv?.loudness ?? 0));
       setVoices(vv?.voices || []);
       setStyles(vv?.styles || []);
+      setProviders((d as unknown as { providers?: Array<{ name: string; base: string; model: string; apply: string; hint: string }> }).providers || []);
+      void loadModels("vision");
+      void loadModels("brain");
+      void loadModels("code");
       setLaapDraft({ bridge: d.laap?.bridge !== false, skills: d.laap?.skills !== false, prefs: d.laap?.prefs !== false });
       setProDraft({ enabled: d.proactive?.enabled !== false, deep: Boolean(d.proactive?.deep), judge: d.proactive?.judge !== false });
       setVisionBase(d.vision?.base || "");
@@ -1158,6 +1172,9 @@ export default function SkydiveChat(props: SkydiveChatProps) {
         /* ignore */
       }
       setCfgMsg("已保存并生效（语音会话会自动重连）");
+      void loadModels("vision", true);
+      void loadModels("brain", true);
+      void loadModels("code", true);
     } catch (e) {
       setCfgMsg("没保存上：" + (e instanceof Error ? e.message : "控制口不可达"));
     } finally {
@@ -1726,7 +1743,7 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             </div>
             <div className="skc-set-sub">视觉模型</div>
             <div className="skc-chips" role="group" aria-label="多模态模型渠道">
-              {VISION_PROVIDERS.map((p) => (
+              {providers.map((p) => (
                 <span key={p.name} className="skc-prov">
                   <button
                     type="button"
@@ -1752,7 +1769,11 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             </label>
             <label className="skc-set-row">
               <span>模型</span>
-              <input className="skc-set-in" data-set="vmodel" value={visionModel} onChange={(e) => setVisionModel(e.target.value)} spellCheck={false} />
+              <select className="skc-set-in skc-sel" data-set="vmodel" value={visionModel} onChange={(e) => setVisionModel(e.target.value)}>
+                {Array.from(new Set([visionModel, ...(modelOpts.vision || [])].filter(Boolean))).map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
             </label>
             <label className="skc-set-row">
               <span>API Key</span>
@@ -1778,7 +1799,12 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             </label>
             <label className="skc-set-row">
               <span>模型</span>
-              <input className="skc-set-in" data-set="bmodel" value={brainModel} placeholder="qwen4:35b-a3b（留空=内置）" onChange={(e) => setBrainModel(e.target.value)} spellCheck={false} />
+              <select className="skc-set-in skc-sel" data-set="bmodel" value={brainModel} onChange={(e) => setBrainModel(e.target.value)}>
+                <option value="">（留空=内置 qwen4:35b-a3b）</option>
+                {Array.from(new Set([brainModel, ...(modelOpts.brain || [])].filter(Boolean))).map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
             </label>
             <label className="skc-set-row">
               <span>API Key</span>
@@ -1837,7 +1863,11 @@ export default function SkydiveChat(props: SkydiveChatProps) {
             </label>
             <label className="skc-set-row">
               <span>模型</span>
-              <input className="skc-set-in" data-set="code-model" value={codeModel} placeholder="deepseek-flash" onChange={(e) => setCodeModel(e.target.value)} spellCheck={false} />
+              <select className="skc-set-in skc-sel" data-set="code-model" value={codeModel} onChange={(e) => setCodeModel(e.target.value)}>
+                {Array.from(new Set([codeModel, ...(modelOpts.code || [])].filter(Boolean))).map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
             </label>
             <label className="skc-set-row">
               <span>API Key</span>

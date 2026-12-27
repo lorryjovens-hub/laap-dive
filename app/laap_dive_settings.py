@@ -63,6 +63,20 @@ DEFAULTS: Dict[str, Any] = {
 
 _LOCK = threading.Lock()
 
+# 多模态模型渠道表（前端不再写死：由 GET /config 的 providers 下发；点一下填 base/model，「去申请」打开 apply）
+PROVIDERS: list[dict] = [
+    {"name": "DeepSeek", "base": "https://api.deepseek.com/v1", "model": "deepseek-flash",
+     "apply": "https://platform.deepseek.com/api_keys", "hint": "现在用的就是这个"},
+    {"name": "火山方舟", "base": "https://ark.cn-beijing.volces.com/api/v3", "model": "doubao-seed-1-6-vision",
+     "apply": "https://console.volcengine.com/ark", "hint": "豆包多模态，国内快"},
+    {"name": "硅基流动", "base": "https://api.siliconflow.cn/v1", "model": "Qwen/Qwen2.5-VL-72B-Instruct",
+     "apply": "https://cloud.siliconflow.cn/account/ak", "hint": "开源视觉模型多"},
+    {"name": "智谱", "base": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4v-flash",
+     "apply": "https://open.bigmodel.cn/usercenter/apikeys", "hint": "glm-4v-flash 免费额度"},
+    {"name": "OpenRouter", "base": "https://openrouter.ai/api/v1", "model": "google/gemini-2.5-flash",
+     "apply": "https://openrouter.ai/keys", "hint": "一家通吃多家模型"},
+]
+
 # ─────────────────────────── 音色表 / 说话风格表 ───────────────────────────
 # 音色 ID 是豆包语音（端到端实时 / TTS）官方音色名，面板里也能自己粘一个。
 VOICES: list[dict] = [
@@ -173,6 +187,7 @@ def public_view() -> Dict[str, Any]:
         "capabilities": dict(d.get("capabilities") or {}),
         "vision": {"base": v.get("base") or "", "model": v.get("model") or "",
                    "has_key": bool(effective_vision_key())},
+        "providers": PROVIDERS,
         "voice": {"has_key": bool(effective_voice_key()),
                   "engine": str(vc.get("engine") or "auto"),
                   "asr_engine": str(vc.get("asr_engine") or "auto"),

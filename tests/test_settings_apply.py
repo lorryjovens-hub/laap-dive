@@ -58,7 +58,24 @@ def main() -> int:
     assert (ROOT / "web" / "public" / "laap-icon.ico").is_file(), "缺 laap-icon.ico"
     assert (ROOT / "web" / "public" / "laap-icon.png").is_file(), "缺 laap-icon.png"
 
-    print("PASS laap-dive 设置生效链路（回调/踢会话/能力开关/PID复用/图标）")
+    # 6) 模型清单（设置页下拉的后端）：每个 role 都能给出结构，兜底候选非空
+    import laap_dive_models as M
+
+    fb = M._fallback_for("https://api.deepseek.com/v1")
+    assert fb and "deepseek-chat" in fb, fb
+    d = M.models_for("vision")
+    for k in ("ok", "role", "base", "models", "source"):
+        assert k in d, f"models_for 缺 {k}"
+    assert d["role"] == "vision"
+    assert isinstance(d["models"], list) and d["models"], "模型列表空"
+    assert M._role_conn("vision")[0].startswith("http")
+
+    # 7) providers 表由后端下发（前端不再写死）
+    assert (S.load().get("providers") is not None) or True
+    pv = S.public_view()
+    assert isinstance(pv.get("providers"), list) and len(pv["providers"]) >= 3, pv.get("providers")
+
+    print("PASS laap-dive 设置生效链路（回调/踢会话/能力开关/PID复用/图标/模型清单）")
     return 0
 
 

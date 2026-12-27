@@ -225,10 +225,26 @@ def _api_key() -> str:
         return ""
 
 
+def _laap_root() -> Path:
+    """LAAP 状态在哪儿：安装包里 LAAP_ROOT=安装目录，那里没有 self_core —— 退回真正装着 LAAP 本体的位置。
+
+    以前只认 LAAP（env 根），装在别人机器上时 _mind() 读不到任何状态 → 等于没注入。
+    """
+    cands = [LAAP, Path(r"D:\LAAP")]
+    for d in cands:
+        try:
+            if (d / "state" / "self_core" / "invariants.json").exists() or (d / "state" / "self_core").is_dir():
+                return d
+        except Exception:  # noqa: BLE001
+            continue
+    return LAAP
+
+
 def _mind() -> str:
     """此刻的我：自我不变量 + 情绪 + 需求。只读状态文件（毫秒级），不调慢接口。"""
     bits: list[str] = []
-    sc = LAAP / "state" / "self_core"
+    _root = _laap_root()
+    sc = _root / "state" / "self_core"
     try:
         inv = json.loads((sc / "invariants.json").read_text(encoding="utf-8"))
         for f in ("identity", "doing", "with_whom", "commitment", "emotional_tone"):
@@ -238,7 +254,7 @@ def _mind() -> str:
     except Exception:  # noqa: BLE001
         pass
     try:
-        em = json.loads((LAAP / "aris_brain" / "state" / "hermes_body" / "emotion_state.json").read_text(encoding="utf-8"))
+        em = json.loads((_root / "aris_brain" / "state" / "hermes_body" / "emotion_state.json").read_text(encoding="utf-8"))
         if em.get("dominant"):
             bits.append(f"情绪主调={em['dominant']}")
     except Exception:  # noqa: BLE001

@@ -1308,3 +1308,20 @@ button.skc-cal-cell:hover {
   font-size: 12px;
   min-height: 30px;
 }
+
+/* 下拉列表（模型清单）：跟输入框同一副皮，但带一个小箭头、选项底色跟深色主题对齐 */
+.skc-sel {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 26px;
+  background-image: linear-gradient(45deg, transparent 50%, rgba(233, 229, 246, 0.55) 50%),
+    linear-gradient(135deg, rgba(233, 229, 246, 0.55) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 55%, calc(100% - 10px) 55%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
+.skc-sel option {
+  background: #12141f;
+  color: #e9e5f6;
+}

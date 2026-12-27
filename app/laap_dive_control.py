@@ -111,6 +111,16 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, **H.stats()})
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if u.path in ("/models", "/api/models"):
+            # 设置页模型下拉：GET /models?role=vision|brain|code[&refresh=1]（用该 role 当前 base+key 去问 /models）
+            q = urllib.parse.parse_qs(u.query)
+            role = str((q.get("role") or ["vision"])[0])[:20]
+            refresh = str((q.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
+            try:
+                import laap_dive_models as M  # noqa: PLC0415
+                return self._send(200, M.models_for(role, refresh=refresh))
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         if u.path in ("/proactive", "/api/proactive"):
             try:
                 import laap_dive_proactive as P  # noqa: PLC0415
