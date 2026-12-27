@@ -1708,7 +1708,12 @@ export default function SkydiveChat(props: SkydiveChatProps) {
 
   /* ───────────────── 渲染 ───────────────── */
   const theme = SKYDIVE_CHAT_THEME[state];
+  /** 长回答里带公式 / 图 / 标题 / 列表的，走 Md（KaTeX + Mermaid）；短的普通句保持纯文本 */
+  const isRich = (t: string) =>
+    t.length > 60 && /(^|\n)#{1,4} |\$\$|\\\(|\\\[|```|\*\*[^*\n]+\*\*|\n\s*[-*] |\n\s*\d+[.)] /.test(t);
+
   const renderText = (m: ChatMessage) => {
+    if (m.role === "aris" && isRich(m.text)) return <Md text={m.text} />;
     if (m.role !== "aris" || m.id !== revealId) return m.text;
     return Array.from(m.text).map((ch, i) => (
       <span key={i} className="skc-w" style={{ animationDelay: `${i * 18}ms` }}>
