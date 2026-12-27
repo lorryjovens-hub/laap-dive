@@ -739,10 +739,19 @@ def memory_recall(query: str) -> str:
     if not tok:
         return "LAAP 记忆门的钥匙读不到（state/memory_gate/gate.token）。"
     q = str(query or "").strip()
-    # 只走 /recent + 关键词重排：语义召回 /recall 目前会把单线程的记忆门堵死（实测 60s 无响应），
-    # 一走它全系统的记忆都跟着卡。等门并发化/索引修好再切回来（见 docs 第 12 节）。
+    # ① 记忆门 /inject：FTS 快路 + 角色分层（lorry 单独一条道）+ 同源宪章签名，实测 ~0.3s，不堵门。
+    #    语义精排 /recall 在这台机上要 40s+ 且会把门锁死（连 /recent 都超时）—— 不从这里调它。
     try:
-        d = _post_json(MEMGATE + "/recent", {"n": 80}, timeout=6, headers={"Authorization": "Bearer " + tok})
+        d = _post_json(MEMGATE + "/inject", {"query": q, "agent": "laap-dive", "recent": 6, "lorry": 3},
+                       timeout=8, headers={"Authorization": "Bearer " + tok})
+        text = str(d.get("text") or "").strip()
+        if text and (int(d.get("relevant") or 0) > 0 or int(d.get("lorry") or 0) > 0):
+            return text[:1800]
+    except Exception:  # noqa: BLE001
+        pass
+    # ② 兜底：/recent + 关键词重排（老路，永不断）
+    try:
+        d = _post_json(MEMGATE + "/recent", {"n": 120}, timeout=6, headers={"Authorization": "Bearer " + tok})
     except Exception as exc:  # noqa: BLE001
         return f"LAAP 记忆门不可达（{type(exc).__name__}: {exc}）"
     items = d.get("items") or []

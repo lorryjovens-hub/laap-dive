@@ -117,9 +117,17 @@ class _Handler(BaseHTTPRequestHandler):
                 import laap_dive_drive as D  # noqa: PLC0415
                 snap = D.snapshot()
                 fld = D.field(snap)
+                ins = D.instruction()
+                pl = {}
+                try:
+                    import laap_dive_plan as PL  # noqa: PLC0415
+                    pl = PL.plan()
+                    ins = ins + chr(10) + PL.render(pl)
+                except Exception:  # noqa: BLE001
+                    pass
                 return self._send(200, {"ok": True, "field": fld, "drives": snap.get("drives"),
                                         "emotion": snap.get("emotion"), "bond": snap.get("bond"),
-                                        "growth": snap.get("growth"), "instruction": D.instruction()})
+                                        "growth": snap.get("growth"), "plan": pl, "instruction": ins})
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         if u.path in ("/models", "/api/models"):

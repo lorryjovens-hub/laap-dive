@@ -299,6 +299,11 @@ def session_create(realtime: bool = False) -> dict:
         import laap_dive_drive as DRV  # noqa: PLC0415
         _ctx = DRV.laap_ctx()
         _instr = DRV.instruction(extra=("[LAAP 认知上下文] " + _ctx[:1200]) if _ctx else "")
+        try:
+            import laap_dive_plan as PL  # noqa: PLC0415
+            _instr = _instr + chr(10) + PL.render(PL.plan(_ctx))
+        except Exception:  # noqa: BLE001
+            pass
     except Exception:  # noqa: BLE001
         _instr = ""
     _instr += vc["style_prompt"]

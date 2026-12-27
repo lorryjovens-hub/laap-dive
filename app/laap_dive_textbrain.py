@@ -152,8 +152,16 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
     try:
         import laap_dive_drive as _DRV  # noqa: PLC0415
         _sys = _DRV.instruction()
+        try:
+            import laap_dive_plan as _PL  # noqa: PLC0415
+            _plan = _PL.plan()
+            _sys = _sys + chr(10) + _PL.render(_plan)
+        except Exception:  # noqa: BLE001
+            _plan = {}
     except Exception:  # noqa: BLE001
         _sys = "中文口语回答。"
+        _plan = {}
+    _temp = float(_plan.get("temperature", 0.5)) if isinstance(_plan, dict) else 0.5
     msgs: List[Dict[str, Any]] = [{"role": "system", "content": _sys}]
     # 给一点此刻上下文：屏幕线索（便宜的那份——只取标题+token 摘要，不现抓）
     ctx = _context_line()
@@ -216,7 +224,7 @@ def ask(text: str, history: Optional[List[Dict[str, str]]] = None, record: bool 
             if time.time() > deadline:
                 err = err or "这轮话说得太久，先给你能给的"
                 break
-            body: Dict[str, Any] = {"model": model, "messages": msgs, "temperature": 0.5, "max_tokens": 2400}
+            body: Dict[str, Any] = {"model": model, "messages": msgs, "temperature": _temp, "max_tokens": 2400}
             if tools:
                 body["tools"] = tools
                 body["tool_choice"] = "auto"
