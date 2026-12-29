@@ -1661,6 +1661,8 @@ def write_code(task: str, dir: str = "", wait_s: int = 4) -> str:
     head = " ".join((got.get("text") or "").split())[:80]
     if got.get("state") == "done":
         return f"写完了（{jid}）：{head or '改完了'}"
+    if got.get("state") == "unconfirmed":
+        return f"执行终态未确认（{jid}），不得视为完成。"
     if got.get("state") == "partial":
         return f"执行结束（{jid}），文件改动与测试结果待核验。"
     if got.get("state") == "cancelling":
@@ -1682,11 +1684,15 @@ def code_status(task_id: str = "") -> str:
     import laap_dive_code as C  # noqa: PLC0415
     eng = C.engine()
     names = {"running": "在写", "done": "写完了", "partial": "执行结束·待核验",
-             "cancelling": "取消中·待终态", "failed": "没写成", "aborted": "停了"}
+             "cancelling": "取消中·待终态", "unconfirmed": "结果未确认", "failed": "没写成", "aborted": "停了"}
     if task_id:
         j = eng.jobs.get(task_id)
         if not j:
-            return f"没有这个活：{task_id}"
+            past = eng.snapshot(task_id)
+            if not past.get("state"):
+                return f"没有可读回执：{task_id}"
+            return (f"{task_id}｜{names.get(past['state'], past['state'])}｜历史回执"
+                    f"｜工具 {past.get('tool_count', 0)} 步｜文件与测试未核验")
         tail = " ".join((j.get("text") or "").split())[-200:]
         tools = "、".join(dict.fromkeys(str(t.get("name")) for t in (j.get("tools") or []) if t.get("name")))
         line = (f"{task_id}｜{names.get(j['state'], j['state'])}｜首句 {j.get('first_delta_s')}s"
