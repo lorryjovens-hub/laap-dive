@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import threading
@@ -199,10 +201,88 @@ def _emit_listeners(jid: str, kind: str, payload: dict) -> None:
 
 # ─────────────────────────── 引擎 ───────────────────────────
 
+class ReceiptStore:
+    """Local, owner-scoped status journal. Never store prompts, output or tool args."""
+
+    def __init__(self, path: Path, owner: str) -> None:
+        self.path = path
+        self.owner = owner
+
+    def _open(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(self.path), timeout=3)
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("""CREATE TABLE IF NOT EXISTS code_receipts (
+                id TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL,
+                updated_at REAL NOT NULL, payload TEXT NOT NULL)""")
+            con.commit()
+        except Exception:
+            con.close()
+            raise
+        return con
+
+    @staticmethod
+    def _payload(job: dict) -> str:
+        tools = job.get("tools") or []
+        return json.dumps({
+            "id": job["id"], "state": job["state"], "t0": job["t0"],
+            "first_delta_s": job.get("first_delta_s"), "done_s": job.get("done_s"),
+            "tool_count": len(tools),
+            "tool_succeeded": sum(t.get("ok") is True for t in tools),
+            "tool_failed": sum(t.get("ok") is False for t in tools),
+            "verified": False,
+        }, ensure_ascii=False, allow_nan=False)
+
+    def create(self, job: dict) -> bool:
+        try:
+            with closing(self._open()) as con, con:
+                con.execute("INSERT INTO code_receipts VALUES (?,?,?,?,?)",
+                            (job["id"], self.owner, job["state"], time.time(), self._payload(job)))
+            return True
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return False
+
+    def update(self, job: dict) -> bool:
+        try:
+            with closing(self._open()) as con, con:
+                cur = con.execute(
+                    "UPDATE code_receipts SET state=?, updated_at=?, payload=? WHERE id=? AND owner=?",
+                    (job["state"], time.time(), self._payload(job), job["id"], self.owner))
+                return cur.rowcount == 1
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return False
+
+    def get(self, jid: str) -> dict:
+        # Read existing journal only; a read must not create a new task or launch PI.
+        if not self.path.is_file():
+            return {}
+        try:
+            uri = self.path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=3)) as con:
+                row = con.execute("SELECT state,payload FROM code_receipts WHERE id=?", (jid,)).fetchone()
+            if not row:
+                return {}
+            data = json.loads(row[1])
+            if not isinstance(data, dict) or data.get("id") != jid:
+                return {}
+            data["state"] = row[0]
+            if row[0] in ("running", "cancelling"):
+                # Other/previous process may have acted; cannot own, resume or
+                # pronounce its outcome from a stale receipt.
+                data["state"] = "unconfirmed"
+                data["prior_state"] = row[0]
+            data["receipt_persisted"] = True
+            return data
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return {}
+
+
 class CodeEngine:
     """常驻 PI RPC 会话。一个进程、一条会话，流式、可 steer、可 abort。"""
 
-    def __init__(self) -> None:
+    def __init__(self, journal_path: Path | None = None) -> None:
+        self.receipts = ReceiptStore(journal_path or (_state_dir() / "code-receipts.sqlite3"), uuid.uuid4().hex)
         self.proc: Optional[subprocess.Popen] = None
         self.jobs: Dict[str, dict] = {}
         self.order: List[str] = []
@@ -403,6 +483,10 @@ class CodeEngine:
         if self.cur == job["id"]:
             self.cur = None
         self.last_used = time.time()
+        job["receipt_persisted"] = self.receipts.update(job)
+        if not job["receipt_persisted"]:
+            job["state"] = "unconfirmed"
+            job["error"] = "终态回执未落盘，结果未确认"
         _emit_listeners(job["id"], "done", self.snapshot(job["id"]))
         self._hook(job)
 
@@ -447,11 +531,14 @@ class CodeEngine:
                 job.setdefault("steers", []).append(p[:200])
                 return {"id": job["id"], "steered": True}
             self._counter += 1
-            jid = "code-" + uuid.uuid4().hex[:5]
+            jid = "code-" + uuid.uuid4().hex
             msg = p if not where else f"（工作目录：{where}）\n{p}"
             job = {"id": jid, "prompt": p, "state": "running", "text": "", "tools": [],
                    "error": "", "retries": 0, "steers": [], "t0": time.time(),
                    "first_delta_s": None, "done_s": None}
+            if not self.receipts.create(job):
+                return {"error": "任务账本不可写，未发送编码任务。"}
+            job["receipt_persisted"] = True
             self.jobs[jid] = job
             self.order.append(jid)
             while len(self.order) > MAX_JOBS:
@@ -490,13 +577,16 @@ class CodeEngine:
                 return {"error": "取消请求发送失败，结果未确认。"}
             job["state"] = "cancelling"
             job["cancel_requested_at"] = time.time()
+            job["receipt_persisted"] = self.receipts.update(job)
             _emit_listeners(job["id"], "state", {"state": "cancelling"})
             return {"id": job["id"], "state": "cancelling"}
 
     # ── 读数 ──
     def snapshot(self, jid: str) -> dict:
-        j = self.jobs.get(jid) or {}
-        return {"id": jid, "state": j.get("state"), "text": j.get("text", ""),
+        j = self.jobs.get(jid)
+        if j is None:
+            return self.receipts.get(jid) or {"id": jid, "state": None}
+        return {"id": jid, "state": j.get("state"), "receipt_persisted": j.get("receipt_persisted", False), "verified": False, "text": j.get("text", ""),
                 "tools": [{"name": t.get("name"), "ok": t.get("ok"), "ms": t.get("ms")} for t in j.get("tools", [])],
                 "error": j.get("error", ""), "first_delta_s": j.get("first_delta_s"), "done_s": j.get("done_s")}
 
@@ -507,6 +597,8 @@ class CodeEngine:
         if j.get("state") == "done":
             base = txt[-160:] if txt else "改完了"
             return (f"[{tn}] {base}" if tn else base)[:240]
+        if j.get("state") == "unconfirmed":
+            return "终态回执未落盘，结果未确认"
         if j.get("state") == "partial":
             return "执行结束，文件改动与测试结果待核验" + (f"｜{tn}" if tn else "")
         if j.get("state") == "cancelling":
