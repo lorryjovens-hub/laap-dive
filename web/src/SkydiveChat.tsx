@@ -964,6 +964,8 @@ export default function SkydiveChat(props: SkydiveChatProps) {
                 setMessages((prev) => [...prev, { id: tid, role: "aris", text: `慢脑做完了：${sm || g}` }]);
               } else if (st === "partial") {
                 setMessages((prev) => [...prev, { id: tid, role: "aris", text: `执行结束，结果待核验：${sm || g}` }]);
+              } else if (st === "unconfirmed") {
+                setMessages((prev) => [...prev, { id: tid, role: "aris", text: `任务结果未确认：${sm || g}` }]);
               } else if (st === "aborted") {
                 setMessages((prev) => [...prev, { id: tid, role: "aris", text: `任务已停止：${sm || g}` }]);
               } else if (st === "failed" || st === "timeout") {
