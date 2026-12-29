@@ -26,6 +26,8 @@ jobs:
         run: python tests/test_quick_actions.py
       - name: 单测 · 五角色路由 + 安全门
         run: python tests/selftest_roles_guard.py
+      - name: 单测 · SQLite 账本恢复与回执
+        run: python tests/test_chatlog_recovery.py
       - name: 安装测试依赖（鉴权单测要 websockets）
         run: pip install websockets
       - name: 单测 · 本地鉴权（控制口 / 网关令牌）
