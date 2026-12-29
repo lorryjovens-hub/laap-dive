@@ -211,6 +211,7 @@ class CodeEngine:
         self.last_used = 0.0
         self.stderr_tail = ""
         self.ready = False
+        self._accepting = True
         self._counter = 0
 
     # ── 进程生命周期 ──
@@ -218,8 +219,14 @@ class CodeEngine:
         return self.proc is not None and self.proc.poll() is None
 
     def start(self) -> str:
+        with _lock:
+            return self._start_locked()
+
+    def _start_locked(self) -> str:
         if self.alive():
             return "已有"
+        if self.proc is not None:
+            self._fail_all_running("PI 旧进程退出，结果未核验")
         cfg = _code_cfg()
         if not cfg["enabled"]:
             return "代码引擎被关了（请 lorry 在设置里打开 code.enabled）"
@@ -247,22 +254,26 @@ class CodeEngine:
             return f"PI 起不来：{type(exc).__name__}: {exc}"
         self.started_at = time.time()
         self.ready = False
-        threading.Thread(target=self._read_stdout, daemon=True).start()
-        threading.Thread(target=self._read_stderr, daemon=True).start()
+        self._accepting = True
+        threading.Thread(target=self._read_stdout, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True).start()
         self.last_used = time.time()
         return "已启动"
 
     def stop(self) -> None:
-        p = self.proc
-        self.proc = None
-        self.cur = None
-        self.ready = False
-        if p is None:
-            return
-        try:
-            p.kill()
-        except Exception:  # noqa: BLE001
-            pass
+        with _lock:
+            p = self.proc
+            if p is not None and p.poll() is None:
+                try:
+                    p.kill()
+                    p.wait(timeout=5)
+                except Exception:
+                    # Do not detach a process that could still execute tools.
+                    return
+            self._fail_all_running("PI 进程已停止，结果未核验")
+            self.proc = None
+            self.cur = None
+            self.ready = False
 
     # ── IO ──
     def _send(self, obj: dict) -> bool:
@@ -272,11 +283,11 @@ class CodeEngine:
             self.proc.stdin.flush()
             return True
         except Exception as exc:  # noqa: BLE001
+            self._accepting = False
             self._fail_all_running(f"发不出去：{type(exc).__name__}: {exc}")
             return False
 
-    def _read_stdout(self) -> None:
-        p = self.proc
+    def _read_stdout(self, p) -> None:
         if p is None or p.stdout is None:
             return
         for raw in p.stdout:
@@ -288,19 +299,27 @@ class CodeEngine:
             except Exception:  # noqa: BLE001
                 continue
             try:
-                self._on_event(ev)
+                with _lock:
+                    if self.proc is not p:
+                        return
+                    self._on_event(ev)
             except Exception:  # noqa: BLE001
                 pass
-        # 进程结束：把还在跑的收尾
-        self._fail_all_running("PI 进程退出了")
+        # A retired reader must never finish work belonging to a new process.
+        with _lock:
+            if self.proc is p:
+                self._accepting = False
+                self._fail_all_running("PI 进程退出了，结果未核验")
 
-    def _read_stderr(self) -> None:
-        p = self.proc
+    def _read_stderr(self, p) -> None:
         if p is None or p.stderr is None:
             return
         try:
             for line in p.stderr:
-                self.stderr_tail = (self.stderr_tail + line)[-1500:]
+                with _lock:
+                    if self.proc is not p:
+                        return
+                    self.stderr_tail = (self.stderr_tail + line)[-1500:]
         except Exception:  # noqa: BLE001
             pass
 
@@ -311,6 +330,10 @@ class CodeEngine:
         return self.jobs.get(self.cur) if self.cur else None
 
     def _on_event(self, ev: dict) -> None:
+        with _lock:
+            self._handle_event(ev)
+
+    def _handle_event(self, ev: dict) -> None:
         t = ev.get("type")
         if t == "message_update":
             d = ev.get("assistantMessageEvent") or {}
@@ -330,6 +353,7 @@ class CodeEngine:
             if job is None:
                 return
             job["tools"].append({"name": ev.get("toolName"), "args": ev.get("args"),
+                                 "call_id": ev.get("toolCallId"),
                                  "t0": time.time(), "ok": None, "out": ""})
             _emit_listeners(job["id"], "tool", {"name": ev.get("toolName"), "args": ev.get("args")})
         elif t == "tool_execution_end":
@@ -338,7 +362,7 @@ class CodeEngine:
                 return
             cid = ev.get("toolCallId")
             for it in reversed(job["tools"]):
-                if it.get("ok") is None and it.get("name") == ev.get("toolName"):
+                if it.get("ok") is None and (it.get("call_id") == cid if cid else it.get("name") == ev.get("toolName")):
                     it["ok"] = not bool(ev.get("isError"))
                     it["ms"] = round((time.time() - it["t0"]) * 1000)
                     it["out"] = _result_text(ev.get("result"))[:300]
@@ -353,20 +377,28 @@ class CodeEngine:
         elif t == "response":
             job = self.jobs.get(str(ev.get("id") or "")) if ev.get("id") else None
             if job is not None and ev.get("success") is False:
-                job["state"] = "failed"
-                job["error"] = str(ev.get("error") or "prompt 被拒")
-                self._finish(job)
+                self._finish(job, "failed", str(ev.get("error") or "prompt 被拒"))
         elif t == "agent_settled":
             job = self._job(self.cur)
             if job is not None:
                 self._finish(job)
 
-    def _finish(self, job: dict) -> None:
-        if job["state"] != "running":
+    def _finish(self, job: dict, state: str | None = None, error: str = "") -> None:
+        if job["state"] not in ("running", "cancelling"):
             return
-        job["state"] = "done" if (job["text"].strip() or any(x.get("ok") for x in job["tools"])) else "failed"
-        if job["state"] == "failed" and not job.get("error"):
-            job["error"] = "模型没说话（可能是网络/配额）"
+        if state is None:
+            if job["state"] == "cancelling":
+                state = "aborted"
+            elif job["text"].strip() or job["tools"]:
+                # RPC settled is not evidence of a changed file or a passing test.
+                state = "partial"
+                error = error or "执行结束，文件改动与测试结果待核验"
+            else:
+                state = "failed"
+                error = error or "模型没有返回有效输出"
+        job["state"] = state
+        if error:
+            job["error"] = error
         job["done_s"] = round(time.time() - job["t0"], 2)
         if self.cur == job["id"]:
             self.cur = None
@@ -377,10 +409,8 @@ class CodeEngine:
     def _fail_all_running(self, why: str) -> None:
         for jid in list(self.order):
             job = self.jobs.get(jid)
-            if job and job["state"] == "running":
-                job["state"] = "failed"
-                job["error"] = why
-                self._finish(job)
+            if job and job["state"] in ("running", "cancelling"):
+                self._finish(job, "failed", why)
 
     def _hook(self, job: dict) -> None:
         if not _HOOK:
@@ -399,14 +429,21 @@ class CodeEngine:
         if not p:
             return {"error": "要我写什么？说一句。"}
         with _lock:
+            if self.alive() and not self._accepting:
+                self.stop()
+                if self.alive():
+                    return {"error": "旧进程状态未确认，已禁止新任务。"}
             if not self.alive():
                 why = self.start()
                 if not self.alive():
                     return {"error": why}
+            if self.cur and (self.jobs.get(self.cur) or {}).get("state") == "cancelling":
+                return {"error": "上一任务正在取消，等终态回执后再开新任务。"}
             if self.cur and (self.jobs.get(self.cur) or {}).get("state") == "running":
                 msg = f"（方向有变）{p}" if not where else f"（方向有变，工作目录 {where}）{p}"
-                self._send({"type": "steer", "message": msg})
                 job = self.jobs[self.cur]
+                if not self._send({"type": "steer", "message": msg}):
+                    return {"error": "方向更新发送失败，结果未确认。"}
                 job.setdefault("steers", []).append(p[:200])
                 return {"id": job["id"], "steered": True}
             self._counter += 1
@@ -422,7 +459,8 @@ class CodeEngine:
                 if old != self.cur:
                     self.jobs.pop(old, None)
             self.cur = jid
-            self._send({"type": "prompt", "id": jid, "message": msg})
+            if not self._send({"type": "prompt", "id": jid, "message": msg}):
+                return {"error": "任务发送失败，结果未确认。"}
             _emit_listeners(jid, "state", {"state": "running"})
             return {"id": jid}
 
@@ -433,22 +471,27 @@ class CodeEngine:
         with _lock:
             if not self.alive() or not self.cur:
                 return {"error": "现在没有在写的活。"}
-            self._send({"type": "steer", "message": t})
             job = self.jobs.get(self.cur) or {}
+            if job.get("state") != "running":
+                return {"error": "任务未处于执行中。"}
+            if not self._send({"type": "steer", "message": t}):
+                return {"error": "方向更新发送失败，结果未确认。"}
             job.setdefault("steers", []).append(t[:200])
-            return {"id": self.cur}
+            return {"id": job["id"]}
 
     def abort(self) -> dict:
         with _lock:
             job = self.jobs.get(self.cur) if self.cur else None
             if not self.alive() or job is None:
                 return {"error": "现在没有在写的活。"}
-            self._send({"type": "abort"})
-            job["state"] = "aborted"
-            job["done_s"] = round(time.time() - job["t0"], 2)
-            self.cur = None
-            self._hook(job)
-            return {"id": job["id"]}
+            if job["state"] == "cancelling":
+                return {"id": job["id"], "state": "cancelling"}
+            if not self._send({"type": "abort"}):
+                return {"error": "取消请求发送失败，结果未确认。"}
+            job["state"] = "cancelling"
+            job["cancel_requested_at"] = time.time()
+            _emit_listeners(job["id"], "state", {"state": "cancelling"})
+            return {"id": job["id"], "state": "cancelling"}
 
     # ── 读数 ──
     def snapshot(self, jid: str) -> dict:
@@ -464,6 +507,10 @@ class CodeEngine:
         if j.get("state") == "done":
             base = txt[-160:] if txt else "改完了"
             return (f"[{tn}] {base}" if tn else base)[:240]
+        if j.get("state") == "partial":
+            return "执行结束，文件改动与测试结果待核验" + (f"｜{tn}" if tn else "")
+        if j.get("state") == "cancelling":
+            return "取消请求已发送，等待终态"
         if j.get("state") == "aborted":
             return "已停" + (f"（前面写了：{txt[-80:]}）" if txt else "")
         if j.get("state") == "failed":
@@ -525,6 +572,8 @@ def reset() -> None:
     with _lock:
         if _ENGINE is not None:
             _ENGINE.stop()
+            if _ENGINE.alive():
+                return
         _ENGINE = None
 
 
@@ -532,13 +581,17 @@ def idle_sweeper() -> None:
     """后台巡一次：跑太久的活 abort；闲太久的进程收掉。"""
     while True:
         time.sleep(30)
-        e = _ENGINE
-        if e is None or not e.alive():
-            continue
-        now = time.time()
-        for jid in list(e.order):
-            j = e.jobs.get(jid)
-            if j and j["state"] == "running" and now - j["t0"] > MAX_JOB_S:
-                e.abort()
-        if e.cur is None and now - e.last_used > IDLE_SHUTDOWN_S:
-            e.stop()
+        with _lock:
+            e = _ENGINE
+            if e is None or not e.alive():
+                continue
+            now = time.time()
+            for jid in list(e.order):
+                j = e.jobs.get(jid)
+                if j and j["state"] == "running" and now - j["t0"] > MAX_JOB_S:
+                    e.abort()
+                elif j and j["state"] == "cancelling" and now - j.get("cancel_requested_at", now) > 60:
+                    # Stalled cancel: retire the worker only if its process actually stops.
+                    e.stop()
+            if e.cur is None and now - e.last_used > IDLE_SHUTDOWN_S:
+                e.stop()
