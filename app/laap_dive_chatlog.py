@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from contextlib import closing
 import os
 import threading
 import time
@@ -32,6 +34,7 @@ LOG_FILE = Path(os.environ.get("LAAP_DIVE_CHATLOG") or (STATE / "chat-log.jsonl"
 DB_FILE = Path(os.environ.get("LAAP_DIVE_DB") or (STATE / "dive.sqlite3"))
 
 _LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
 VALID_SOURCES = ("voice", "typed", "proactive", "device", "screen", "system", "task", "lumen", "research")
 MAX_TEXT = 4000  # 单条上限；太长的正文截断后保留头尾（日历只做预览，全文在记忆库里）
 
@@ -44,70 +47,89 @@ def _conn():
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(DB_FILE), timeout=8)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+    except Exception:
+        con.close()
+        raise
     return con
 
 
+def _legacy_rows():
+    """Yield valid backup rows without loading a whole ledger into memory."""
+    try:
+        with LOG_FILE.open("r", encoding="utf-8", errors="replace") as log:
+            for line in log:
+                try:
+                    r = json.loads(line)
+                    if not isinstance(r, dict) or not r.get("id") or not r.get("text"):
+                        continue
+                    yield (str(r["id"]), float(r.get("ts") or 0), str(r.get("date") or ""),
+                           str(r.get("time") or ""), str(r.get("role") or ""),
+                           str(r["text"]), str(r.get("source") or "system"),
+                           str(r.get("session") or ""))
+                except (ValueError, TypeError, OverflowError):
+                    continue
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        # The backup is optional; the committed SQLite ledger remains usable.
+        # No conversation contents or paths in logs.
+        _LOG.warning("chatlog backup read failed (%s)", type(exc).__name__)
+
+
+_INSERT = (
+    "INSERT OR IGNORE INTO messages(id,ts,date,time,role,text,source,session) "
+    "VALUES (?,?,?,?,?,?,?,?)"
+)
+
+
 def ensure_db() -> bool:
-    """建表 + 一次性把旧 chat-log.jsonl 搬进 sqlite（按 id 去重，幂等）。"""
+    """Initialize and idempotently reconcile legacy backup rows on process startup."""
     global _DB_READY
     if _DB_READY:
         return True
     try:
         with _LOCK:
-            con = _conn()
-            con.execute("""CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY, ts REAL, date TEXT, time TEXT, role TEXT,
-                text TEXT, source TEXT, session TEXT)""")
-            con.execute("CREATE INDEX IF NOT EXISTS idx_msg_ts ON messages(ts)")
-            con.execute("CREATE INDEX IF NOT EXISTS idx_msg_date ON messages(date)")
-            con.execute("""CREATE TABLE IF NOT EXISTS research (
-                id TEXT PRIMARY KEY, ts REAL, q TEXT, title TEXT, depth TEXT,
-                words INTEGER, score REAL, path TEXT)""")
-            con.commit()
-            n = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            if n == 0 and LOG_FILE.exists():
-                rows = []
-                for line in LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        r = json.loads(line)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if isinstance(r, dict) and r.get("text") and r.get("id"):
-                        rows.append((str(r["id"]), float(r.get("ts") or 0), str(r.get("date") or ""),
-                                     str(r.get("time") or ""), str(r.get("role") or ""),
-                                     str(r.get("text") or ""), str(r.get("source") or "system"),
-                                     str(r.get("session") or "")))
-                if rows:
-                    con.executemany(
-                        "INSERT OR IGNORE INTO messages(id,ts,date,time,role,text,source,session) VALUES (?,?,?,?,?,?,?,?)",
-                        rows)
-                    con.commit()
-            con.close()
-        _DB_READY = True
+            if _DB_READY:
+                return True
+            with closing(_conn()) as con, con:
+                con.execute("""CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY, ts REAL, date TEXT, time TEXT, role TEXT,
+                    text TEXT, source TEXT, session TEXT)""")
+                con.execute("CREATE INDEX IF NOT EXISTS idx_msg_ts ON messages(ts)")
+                con.execute("CREATE INDEX IF NOT EXISTS idx_msg_date ON messages(date)")
+                con.execute("""CREATE TABLE IF NOT EXISTS research (
+                    id TEXT PRIMARY KEY, ts REAL, q TEXT, title TEXT, depth TEXT,
+                    words INTEGER, score REAL, path TEXT)""")
+                # Do not skip a nonempty database: older versions could append a
+                # JSONL record after a failed SQLite write. Never replace an ID
+                # already committed by the authoritative store.
+                con.executemany(_INSERT, _legacy_rows())
+            _DB_READY = True
         return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:
+        _LOG.warning("chatlog primary initialization failed (%s)", type(exc).__name__)
         return False
 
 
-def _db_insert(rec: Dict[str, Any]) -> None:
+def _db_insert(rec: Dict[str, Any]) -> bool:
+    """Return True only after SQLite commits this new record."""
     if not ensure_db():
-        return
+        return False
     try:
         with _LOCK:
-            con = _conn()
-            con.execute(
-                "INSERT OR IGNORE INTO messages(id,ts,date,time,role,text,source,session) VALUES (?,?,?,?,?,?,?,?)",
-                (str(rec.get("id")), float(rec.get("ts") or 0), str(rec.get("date") or ""),
-                 str(rec.get("time") or ""), str(rec.get("role") or ""), str(rec.get("text") or ""),
-                 str(rec.get("source") or "system"), str(rec.get("session") or "")))
-            con.commit()
-            con.close()
-    except Exception:  # noqa: BLE001
-        pass
+            with closing(_conn()) as con, con:
+                cur = con.execute(_INSERT, (
+                    str(rec["id"]), float(rec["ts"]), str(rec["date"]), str(rec["time"]),
+                    str(rec["role"]), str(rec["text"]), str(rec["source"]), str(rec["session"])))
+                inserted = cur.rowcount == 1
+            if not inserted:
+                _LOG.warning("chatlog primary insert ignored; record not acknowledged")
+            return inserted
+    except Exception as exc:
+        _LOG.warning("chatlog primary insert failed (%s)", type(exc).__name__)
+        return False
 
 
 def _db_rows(sql: str, args: tuple = ()) -> List[Dict[str, Any]]:
@@ -172,14 +194,16 @@ def record(role: str, text: str, source: str = "voice", session: str = "", ts: O
     }
     if not rec["text"]:
         return {}
-    _db_insert(rec)          # ① 同源 sqlite（主存）
+    # SQLite is authoritative. No positive receipt or backup-only write on failure.
+    if not _db_insert(rec):
+        return {}
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _LOCK:
             with open(LOG_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # SQLite already committed; backup is best effort.
+        _LOG.warning("chatlog backup append failed (%s)", type(exc).__name__)
     return rec
 
 
