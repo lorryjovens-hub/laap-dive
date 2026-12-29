@@ -496,6 +496,10 @@ export default function SkydiveChat(props: SkydiveChatProps) {
   /** 上传（图片/录音/视频丢进对话框）忙不忙 */
   const [upBusy, setUpBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  /** 语音连不上的提示：同一条 15s 内只说一次（免得页面重连时刷屏） */
+  const lastVoiceErrRef = useRef(0);
+  /** 网关的 notice（为什么降级）：同一条只说一次 */
+  const lastNoticeRef = useRef("");
   const fileRef = useRef<HTMLInputElement | null>(null);
   /** 已经上屏过的研究编号（轮询 + WS 两条路去重） */
   const docIdsRef = useRef<Set<string>>(new Set());
@@ -1008,8 +1012,21 @@ export default function SkydiveChat(props: SkydiveChatProps) {
                 const kind = m.type === "video" ? "video" : "image";
                 setMessages((prev) => [...prev, { id: nextId(kind), role: "aris", text: kind === "video" ? "视频做好了，你看看。" : "图做好了。", media: { kind, path } }]);
               }
+            } else if (m.type === "notice") {
+              // 网关的「为什么降级」：云端被拒（403 / 资源没授权）→ 已切本机语音。同一条只说一次。
+              const msg = String(m.message || "").trim();
+              if (msg && msg !== lastNoticeRef.current) {
+                lastNoticeRef.current = msg;
+                setMessages((prev) => [...prev, { id: nextId("note"), role: "aris", text: msg }]);
+              }
             } else if (m.type === "error") {
               console.warn("[laap-dive]", m.message);
+              const msg = String(m.message || "").trim();
+              const now = Date.now();
+              if (msg && now - lastVoiceErrRef.current > 15000) {
+                lastVoiceErrRef.current = now;
+                setMessages((prev) => [...prev, { id: nextId("verr"), role: "aris", text: `语音连不上：${msg}` }]);
+              }
             }
           };
 

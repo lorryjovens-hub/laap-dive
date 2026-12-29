@@ -118,9 +118,12 @@ class BallWindow:
 
     def clamp(self) -> None:
         ax, ay, aw, ah = self.area()
-        # 至少露出 120px，别拖没了
-        self.st["x"] = max(ax - self.st["w"] + 120.0, min(self.st["x"], ax + aw - 120.0))
-        self.st["y"] = max(ay, min(self.st["y"], ay + ah - 80.0))
+        # 整个窗口必须落在工作区内。以前只留 120px/80px 的“露边” —— 上次收成 220 的小球时
+        # 存的坐标，下次启动按 430×700 展开就把球顶到屏幕下面去了（2026-12-29 语音球看不见）。
+        w = float(self.st.get("w") or W)
+        h = float(self.st.get("h") or H)
+        self.st["x"] = max(ax, min(self.st["x"], ax + aw - w))
+        self.st["y"] = max(ay, min(self.st["y"], ay + ah - h))
 
     def load(self) -> None:
         ax, ay, aw, ah = self.area()
@@ -285,7 +288,7 @@ def main() -> int:
                 from System.Windows.Media.Imaging import BitmapFrame  # noqa: PLC0415
                 _ico = HERE.parent / "web" / "laap-icon.ico"
                 if _ico.exists():
-                    win.Icon = BitmapFrame.Create(_ico.as_uri())
+                    win.Icon = BitmapFrame.Create(Uri(_ico.as_uri()))
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
 

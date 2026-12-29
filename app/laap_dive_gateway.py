@@ -73,6 +73,8 @@ LOG_FILE = HERE / "_scratch" / "laap-dive-gateway.log"
 # 正在连着的中转（cid → {client, up, state}）。慢脑任务完成时要广播 + 让它说出来。
 CLIENTS: dict = {}
 _LOOP = None  # 网关的 asyncio loop（慢脑的回调来自后台线程，要用它切回来）
+# 上游（Seeduplex / Seed-Realtime）连不上时的退避：n 连败次数，until 解禁时间戳
+_UP_BACKOFF: dict = {"n": 0, "until": 0.0}
 
 
 def kick_clients(reason: str = "settings") -> None:
@@ -97,6 +99,27 @@ def kick_clients(reason: str = "settings") -> None:
         asyncio.run_coroutine_threadsafe(_go(), _LOOP)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _upstream_reason(exc: Exception) -> str:
+    """上游拒绝的「真话」：HTTP 状态 + body 里的 message。
+
+    403 光看异常类型只能知道「被拒了」，说不出是哪条资源没授权。
+    body 里那句 `[resource_id=volc.speech.dialog] requested resource not granted`
+    才是能拿去火山控制台对账的东西（2026-12-28 实测：火山侧语音资源全线 not granted，
+    不是 LAAP 的错，UI 上必须说清楚，不然看着像又坏了）。
+    """
+    resp = getattr(exc, "response", None)
+    status = str(getattr(resp, "status_code", "") or "")
+    body = ""
+    try:
+        raw = getattr(resp, "body", b"") or b""
+        body = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    except Exception:  # noqa: BLE001
+        body = ""
+    m = re.search(r'"message"\s*:\s*"([^"]{1,200})"', body or "")
+    said = m.group(1) if m else (" ".join((body or "").split())[:160] or str(exc)[:160])
+    return (f"HTTP {status} " if status else "") + said
 
 
 def _speakable(text: str, limit: int = 70) -> str:
@@ -719,7 +742,14 @@ async def local_session(client, cid: str) -> None:
                         return {"text": t0, "res": r0}
 
                     gate.begin(_spec)
-                if silence >= 20 or len(rec) > 48000 * 2:   # 500ms 静音 或 录满 15s
+                # 端点判定（2026-12-28 重算字节）：原来写 `len(rec) > 48000 * 2` 并注释「录满 15s」，
+                # 但 20ms/640B 的流里 96000B 只有 **3 秒** —— 一句长话被拦腰切断，ASR 只收到半句，
+                # 表现就是「吞字」。现在上限按真 15 秒算；静音阈值再看半截字幕说没说完整：
+                # 带标点/空白收尾 → 400ms 就切，没说完 → 给到 800ms（中文逗号停顿本来就有半秒）。
+                cap = 480000                          # 15s @16k s16le（32000B/s）
+                _tail = (partial_text or "").strip()
+                wait = 40 if (_tail and not re.search(r"[。！？!?…\s]$", _tail)) else 20
+                if silence >= wait or len(rec) > cap:
                     active = False
                     voiced = 0
                     silence = 0
@@ -847,7 +877,11 @@ async def handle(client) -> None:
 
     up = None
     rt = False
-    if rt_available():
+    # 上游刚连不上过：退避窗口内不再打上游（页面重连很密，会把上游打成筛子）
+    _cool = time.time() < _UP_BACKOFF["until"]
+    if _cool:
+        _log("up", f"{cid} 上游退避中（还剩 {int(_UP_BACKOFF['until'] - time.time())}s）")
+    if (not _cool) and rt_available():
         try:
             up = await connect(RT_URL, additional_headers={"X-Api-Key": key}, open_timeout=10,
                                max_size=8 * 1024 * 1024, ping_interval=None, proxy=None)
@@ -867,24 +901,51 @@ async def handle(client) -> None:
             except Exception:  # noqa: BLE001
                 pass
             up = None
-    if up is None:
+    if up is None and not _cool:
         try:
             up = await connect(UPSTREAM, additional_headers={"X-Api-Key": key}, open_timeout=10,
                                max_size=8 * 1024 * 1024, ping_interval=None, proxy=None)
         except Exception as exc:  # noqa: BLE001
-            _log("up", f"{cid} 连上游失败 {type(exc).__name__}: {exc}")
+            why = _upstream_reason(exc)
+            _log("up", f"{cid} 连上游失败 {type(exc).__name__}: {exc} | {why}")
+            _UP_BACKOFF["n"] += 1
+            _UP_BACKOFF["until"] = time.time() + min(30.0, float(2 ** min(5, int(_UP_BACKOFF["n"]))))
             if eng == "auto":
                 try:
                     import laap_dive_localvoice as LV  # noqa: PLC0415
                     if LV.available():
                         _log("up", f"{cid} 云端连不上 → 走本地语音兑底")
+                        await _send_json(client, {
+                            "type": "notice", "stage": "upstream",
+                            "message": f"云端语音被拒（{why}）→ 已切本机语音：能对话，但不能打断、每轮要多等半拍。",
+                        })
                         await local_session(client, cid)
                         return
                 except Exception:  # noqa: BLE001
                     pass
-            await _send_json(client, {"type": "error", "stage": "connect", "message": f"{type(exc).__name__}: {exc}"})
+            await _send_json(client, {"type": "error", "stage": "connect", "message": why})
             return
+    if up is None:
+        # 退避窗口内：不碰上游。auto 有本地就走本地；没就告诉前端稍后再试
+        if eng == "auto":
+            try:
+                import laap_dive_localvoice as LV  # noqa: PLC0415
+                if LV.available():
+                    _log("up", f"{cid} 上游退避中 → 走本地语音")
+                    await _send_json(client, {
+                        "type": "notice", "stage": "upstream",
+                        "message": "云端语音刚被拒过，正在退避 → 这一次走本机语音（不能打断）。",
+                    })
+                    await local_session(client, cid)
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        await _send_json(client, {"type": "error", "stage": "connect",
+                                  "message": "云端语音没连上（上游拒绝），稍后自动重试"})
+        return
 
+    _UP_BACKOFF["n"] = 0
+    _UP_BACKOFF["until"] = 0.0
     _log("conn", f"{cid} browser connected → upstream opened")
     state = {"ready": False, "pending": [], "last_state": "", "t0": time.monotonic(), "rt": rt}
     closed = asyncio.Event()
