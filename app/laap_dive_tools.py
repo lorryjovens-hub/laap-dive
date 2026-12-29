@@ -1661,6 +1661,10 @@ def write_code(task: str, dir: str = "", wait_s: int = 4) -> str:
     head = " ".join((got.get("text") or "").split())[:80]
     if got.get("state") == "done":
         return f"写完了（{jid}）：{head or '改完了'}"
+    if got.get("state") == "partial":
+        return f"执行结束（{jid}），文件改动与测试结果待核验。"
+    if got.get("state") == "cancelling":
+        return f"正在取消（{jid}），尚未收到终态。"
     if got.get("state") == "failed":
         return f"没写成（{jid}）：{got.get('error') or '原因不明'}"
     if got.get("state") == "aborted":
@@ -1677,7 +1681,8 @@ def code_status(task_id: str = "") -> str:
     """看代码引擎在写什么 / 写成什么样。"""
     import laap_dive_code as C  # noqa: PLC0415
     eng = C.engine()
-    names = {"running": "在写", "done": "写完了", "failed": "没写成", "aborted": "停了"}
+    names = {"running": "在写", "done": "写完了", "partial": "执行结束·待核验",
+             "cancelling": "取消中·待终态", "failed": "没写成", "aborted": "停了"}
     if task_id:
         j = eng.jobs.get(task_id)
         if not j:
@@ -1696,6 +1701,9 @@ def code_status(task_id: str = "") -> str:
         return "代码引擎没在跑（还没开过工）。"
     if not s["busy"]:
         return "代码引擎空闲着（常驻进程活着，随时可开工）。"
+    current = eng.jobs.get(s["cur"]) or {}
+    if current.get("state") == "cancelling":
+        return f"正在取消（{s['cur']}），尚未收到终态。"
     return f"正在写（{s['cur']}）：{s['text'].strip()[-160:] or '刚起手'}"
 
 
@@ -1705,7 +1713,7 @@ def code_stop() -> str:
     r = C.engine().abort()
     if r.get("error"):
         return str(r["error"])
-    return f"停了（{r.get('id')}）。"
+    return f"已请求取消（{r.get('id')}），等待执行引擎确认停止。"
 
 
 def code_tell(text: str) -> str:
@@ -1721,7 +1729,7 @@ TOOLS.extend([
     _fn("write_code",
         "让常驻代码引擎立刻开写（PI 会话常驻，不重启、流式出字、能改口干、能停）。"
         "lorry 说「写个 xx / 改一下这个脚本 / 帮我写段代码」时用它，不要派 delegate_task —— "
-        "除非那活要跑十分钟以上。返回时引擎已经开写了，末尾会自动通知你做完了。",
+        "除非那活要跑十分钟以上。返回时引擎已经开写了，末尾会通知执行结束；没有核验依据不能算写完。",
         {"task": {"type": "string", "description": "要写/改什么，说清目标与文件"},
          "dir": {"type": "string", "description": "在哪个目录里做事（可省，默认代码工作区）"},
          "wait_s": {"type": "integer", "description": "等首句最多几秒（默认 4）"}},
