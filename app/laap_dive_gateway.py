@@ -168,10 +168,10 @@ async def _push_task_event(ev: dict) -> None:
     msg = {"type": "task", "id": ev.get("id"), "kind": ev.get("kind"), "status": ev.get("status"),
            "goal": str(ev.get("goal") or "")[:120], "summary": str(ev.get("summary") or "")[:300]}
     # 任务事件也要进对话账本 —— 不然「刚才做的两件做成了吗」只有气泡知道，文字脑一点都看不见
-    if ev.get("status") in ("done", "failed", "timeout", "partial", "aborted"):
+    if ev.get("status") in ("done", "failed", "timeout", "partial", "aborted", "unconfirmed"):
         try:
             import laap_dive_chatlog as _CLt  # noqa: PLC0415
-            st = {"done": "做完了", "failed": "没做成", "timeout": "超时", "partial": "执行结束·待核验", "aborted": "已停止"}.get(
+            st = {"done": "做完了", "failed": "没做成", "timeout": "超时", "partial": "执行结束·待核验", "aborted": "已停止", "unconfirmed": "结果未确认"}.get(
                 str(ev.get("status")), str(ev.get("status")))
             _CLt.record("aris", f"【任务·{st}】{str(ev.get('goal') or '')[:80]}：{str(ev.get('summary') or '')[:200]}",
                         source="task", session="dive")
@@ -182,7 +182,7 @@ async def _push_task_event(ev: dict) -> None:
             await c["client"].send(json.dumps(msg, ensure_ascii=False))
         except Exception:  # noqa: BLE001
             pass
-    if ev.get("status") in ("done", "failed", "timeout", "partial", "aborted") and ev.get("summary"):
+    if ev.get("status") in ("done", "failed", "timeout", "partial", "aborted", "unconfirmed") and ev.get("summary"):
         label = {"done": "做完了", "partial": "执行结束，结果待核验", "aborted": "已停止"}.get(str(ev.get("status")), "出了点状况")
         line = f"慢脑那边{label}：{_speakable(ev.get('summary'))}"
         _log("task", f"{ev.get('id')} {ev.get('status')} → 通报")
